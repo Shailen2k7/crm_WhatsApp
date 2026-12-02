@@ -51,7 +51,10 @@ export interface ChatContext {
 }
 
 export type DecisionAction = 'reply' | 'verdict' | 'book' | 'handoff' | 'wait';
-export type DecisionVerdict = 'none' | 'gtv_eligible' | 'gtv_highly_eligible' | 'not_eligible_offer_ifv' | 'ifv_eligible';
+export type DecisionVerdict = 'none' | 'gtv_eligible' | 'gtv_highly_eligible' | 'not_eligible_offer_ifv' | 'not_eligible'
+  | 'doctor_plab' | 'dentist_ore' | 'ifv_eligible';
+/** Verdicts that need no CV: a doctor or dentist saying so is enough. */
+const NO_CV_VERDICTS: DecisionVerdict[] = ['doctor_plab', 'dentist_ore'];
 export interface Decision {
   action: DecisionAction;
   messages: string[];
@@ -69,7 +72,7 @@ const DECISION_SCHEMA = {
   properties: {
     action: { type: 'string', enum: ['reply', 'verdict', 'book', 'handoff', 'wait'] },
     messages: { type: 'array', items: { type: 'string' } },
-    verdict: { type: 'string', enum: ['none', 'gtv_eligible', 'gtv_highly_eligible', 'not_eligible_offer_ifv', 'ifv_eligible'] },
+    verdict: { type: 'string', enum: ['none', 'gtv_eligible', 'gtv_highly_eligible', 'not_eligible_offer_ifv', 'not_eligible', 'doctor_plab', 'dentist_ore', 'ifv_eligible'] },
     slot: { type: 'string' },
     email: { type: 'string' },
     handoff_reason: { type: 'string' },
@@ -92,7 +95,12 @@ export function verdictInThread(messages: ChatMessage[]): string | null {
     if (m.direction !== 'out' || !m.body) continue;
     const b = m.body.toLowerCase();
     if (/assessed as eligible for the uk global talent/.test(b)) return 'eligible for the Global Talent Visa';
-    if (/not eligible for the uk global talent|profile is not eligible/.test(b)) return 'not eligible for the Global Talent Visa (Innovator Founder Visa offered)';
+    if (/route to work as a doctor in the uk is plab/.test(b)) return 'a doctor: not counted for GTV, the PLAB route was shared';
+    if (/route to work as a dentist in the uk is the overseas registration exam/.test(b)) return 'a dentist: not counted for GTV, the ORE route was shared';
+    if (/not eligible for the uk global talent|profile is not eligible/.test(b)) {
+      return /innovator founder/.test(b) ? 'not eligible for the Global Talent Visa (Innovator Founder Visa offered)'
+        : 'not eligible for the Global Talent Visa (not from tech, no other route offered)';
+    }
     if (/eligible to explore the uk innovator founder/.test(b)) return 'eligible to explore the Innovator Founder Visa';
   }
   return null;
@@ -310,7 +318,7 @@ export function checkDecision(d: Decision, ctx: ChatContext): Checked {
     if (verdictInThread(ctx.messages) || ctx.state.verdict) return handoff('A verdict was already given in this chat and the customer is asking for another look.');
     const hasProfile = ctx.files.some((f) => f.pdfBase64 || f.imageBase64 || (f.text && f.text.length > 200))
       || ctx.messages.filter((m) => m.direction === 'in' && !/filled (in|out) your form/i.test(m.body || '')).map((m) => m.body || '').join(' ').length > 100;
-    if (!hasProfile) return handoff('The assistant wanted to give a verdict without a CV or a written profile.');
+    if (!hasProfile && !NO_CV_VERDICTS.includes(d.verdict)) return handoff('The assistant wanted to give a verdict without a CV or a written profile.');
     if (messages.length > 1) return handoff('The assistant wrote more than one extra line for a verdict.');
     if (messages.some((m) => m.includes('{{MEET_LINK}}'))) return handoff('The verdict line referred to a meeting link.');
     return { kind: 'verdict', verdict: d.verdict, messages, note };

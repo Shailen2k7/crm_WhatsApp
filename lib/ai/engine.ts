@@ -38,6 +38,7 @@ import {
   checkDecision, isAiMessage, think as realThink,
   type ChatContext, type ChatFile, type ChatMessage, type Checked, type LeadFacts, type Thinker,
 } from './brain';
+import { NOT_ELIGIBLE_MESSAGE, DOCTOR_ROUTE_MESSAGE, DENTIST_ROUTE_MESSAGE } from './playbook';
 import {
   loadConfig, loadIndex, loadState, loadStates, record, saveIndex, saveState,
   type AiConfig, type AiIndex, type AiState, type PlanStep, type Verdict,
@@ -71,11 +72,26 @@ const VERDICT_REPLIES: Record<Verdict, string[]> = {
   gtv_high: ['gtveligible1', 'gtveligible2'],
   not: ['noneligiblegtv', 'noneligiblegtv2'],
   ifv: ['ifveligible', 'noneligiblegtv2'],
+  // No saved reply: a fixed message from the playbook (VERDICT_FIXED below).
+  not_plain: [],
+  doctor: [],
+  dentist: [],
 };
+/** Verdicts whose message is fixed in the playbook rather than a saved reply (Shailen, 2 Dec 2026). */
+const VERDICT_FIXED: Partial<Record<Verdict, string>> = {
+  not_plain: NOT_ELIGIBLE_MESSAGE,
+  doctor: DOCTOR_ROUTE_MESSAGE,
+  dentist: DENTIST_ROUTE_MESSAGE,
+};
+/** The CRM tag on doctors and dentists, so the team can find them (they are not GTV leads). */
+const DOCTOR_TAG = 'doctor-route';
 const VERDICT_LABEL: Record<Verdict, string> = {
   gtv: 'Eligible for the Global Talent Visa',
   gtv_high: 'Highly eligible for the Global Talent Visa',
   not: 'Not eligible for the Global Talent Visa (Innovator Founder Visa offered)',
+  not_plain: 'Not eligible for the Global Talent Visa (not from tech, so no other route offered)',
+  doctor: 'Doctor: not counted for the Global Talent Visa, PLAB route shared',
+  dentist: 'Dentist: not counted for the Global Talent Visa, ORE route shared',
   ifv: 'Eligible to explore the Innovator Founder Visa',
 };
 
@@ -320,7 +336,15 @@ Promise<{ steps: PlanStep[] } | { error: string }> {
   }
 
   const verdict: Verdict = checked.verdict === 'gtv_eligible' ? 'gtv' : checked.verdict === 'gtv_highly_eligible' ? 'gtv_high'
-    : checked.verdict === 'ifv_eligible' ? 'ifv' : 'not';
+    : checked.verdict === 'ifv_eligible' ? 'ifv' : checked.verdict === 'not_eligible' ? 'not_plain'
+      : checked.verdict === 'doctor_plab' ? 'doctor' : checked.verdict === 'dentist_ore' ? 'dentist' : 'not';
+  const fixed = VERDICT_FIXED[verdict];
+  if (fixed) {
+    const steps: PlanStep[] = [text(fixed.replace(/\{\{\s*name\s*\}\}/gi, firstNameOf(lead?.full_name)).trim())];
+    for (const m of checked.messages) steps.push(text(m));
+    steps.push({ kind: 'lead', verdict, reason: checked.note, status: 'todo' });
+    return { steps };
+  }
   const shortcuts = VERDICT_REPLIES[verdict];
   const { data, error } = await run.admin.from('relay_quick_replies').select('shortcut, body, attachments')
     .eq('workspace_id', run.ws).in('shortcut', shortcuts);
@@ -486,11 +510,18 @@ async function carryOut(
       state.verdict = v; state.verdictAt = at;
       if (lead) {
         const isIfvLead = /ifv|innovator/i.test(lead.visa_type || '');
+        // Doctors and dentists are not counted for GTV (not_eligible keeps the GTV chases and the
+        // PC1 / PC2 call messages away), but they are live leads for their own route: tagged, never Junk.
         const eligibility = v === 'gtv_high' ? 'highly_eligible' : v === 'gtv' || (v === 'ifv' && isIfvLead) ? 'eligible' : 'not_eligible';
         await durable.from('leads').update({ eligibility, eligibility_at: at, eligibility_source: 'ai' }).eq('id', lead.id);
-        // Not eligible for GTV: the team moves these leads to Junk (the IFV offer has gone).
+        if (v === 'doctor' || v === 'dentist') {
+          const { data: tagRow } = await durable.from('leads').select('tags').eq('id', lead.id).maybeSingle();
+          const tags = ((tagRow as { tags: string[] | null } | null)?.tags || []);
+          if (!tags.includes(DOCTOR_TAG)) await durable.from('leads').update({ tags: [...tags, DOCTOR_TAG] }).eq('id', lead.id);
+        }
+        // Not eligible for GTV: the team moves these leads to Junk (with or without the IFV offer).
         // Only from the early stages; a lead the team is working (hot, won, lost…) keeps its stage.
-        if (v === 'not' && JUNK_FROM.has(lead.stage || '')) {
+        if ((v === 'not' || v === 'not_plain') && JUNK_FROM.has(lead.stage || '')) {
           const { error: stErr } = await durable.from('leads').update({ stage: 'junk' }).eq('id', lead.id).eq('stage', lead.stage || '');
           if (!stErr) {
             await durable.from('activity').insert({

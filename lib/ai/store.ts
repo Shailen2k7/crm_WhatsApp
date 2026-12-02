@@ -29,7 +29,9 @@ export interface AiConfig {
 }
 export const DEFAULT_CONFIG: AiConfig = { enabled: false, activatedAt: null, bookingSlug: 'shailen', followUps: true };
 
-export type Verdict = 'gtv' | 'gtv_high' | 'not' | 'ifv';
+/** not = not eligible, IFV offered (tech background); not_plain = not eligible, nothing offered;
+ *  doctor / dentist = not counted for GTV, the PLAB / ORE route shared. */
+export type Verdict = 'gtv' | 'gtv_high' | 'not' | 'not_plain' | 'doctor' | 'dentist' | 'ifv';
 
 export type PlanStep =
   | { kind: 'text'; body: string; status: StepStatus; messageId?: string }
