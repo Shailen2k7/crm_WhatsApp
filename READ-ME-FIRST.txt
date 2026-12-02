@@ -1,0 +1,6 @@
+Only 2 files changed. Upload both to GitHub, replacing the old ones at the same paths:
+
+  app/global-talent-visa-assessment/GtvLanding.tsx
+  app/global-talent-visa-assessment/gtv.css
+
+Netlify redeploys on its own after the upload. No environment variables changed.
