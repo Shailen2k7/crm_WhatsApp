@@ -1,6 +1,16 @@
-Only 2 files changed. Upload both to GitHub, replacing the old ones at the same paths:
+FIX FOR THE FAILED NETLIFY BUILD
 
-  app/global-talent-visa-assessment/GtvLanding.tsx
-  app/global-talent-visa-assessment/gtv.css
+Netlify error: Cannot find module '@/lib/gtv-scoring'
+The website code needs the file lib/gtv-scoring.ts, and GitHub doesn't have it
+(or doesn't know where "@/lib" points). Upload these 2 files:
 
-Netlify redeploys on its own after the upload. No environment variables changed.
+1. lib/gtv-scoring.ts
+   On GitHub, from the repository MAIN page (top level, next to package.json):
+   Add file > Upload files > drag the whole "lib" folder from here > Commit.
+   It must end up at  lib/gtv-scoring.ts  (not inside the app folder).
+
+2. tsconfig.json
+   Also on the repository MAIN page: Add file > Upload files > drag tsconfig.json > Commit.
+   This replaces the existing one. It tells the build that "@/lib" means the lib folder.
+
+Netlify rebuilds on its own after the commit.
