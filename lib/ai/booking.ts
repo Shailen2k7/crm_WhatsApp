@@ -1,11 +1,13 @@
 // =============================================================================
 // CALL BOOKING — the assistant books on the same CRM booking page customers
 // use (crm.migrizo.com/book/<slug>), through that page's own endpoints. So a
-// call it books is a normal CRM meeting: same calendar rules, same email
-// invite, same reminders. It never writes to the meetings table itself.
+// call it books is a normal CRM meeting: same email invite, same reminders. It
+// never writes to the meetings table itself. Since 4 Dec 2026 it books at the
+// customer's own time on a 15-minute grid (signed, see calendar.ts).
 // =============================================================================
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { linkedSignal } from '@/lib/automation/signals';
+import { createHmac } from 'crypto';
+import { freeStarts, loadCalendar, STEP_MINUTES } from './calendar';
 
 const CRM_BASE = (process.env.CRM_BASE_URL || 'https://crm.migrizo.com').replace(/\/$/, '');
 const IST = 'Asia/Kolkata';
@@ -40,35 +42,61 @@ export function describeSlot(iso: string, phoneE164: string): string {
 
 export interface SlotList { slots: string[]; text: string; error: string | null }
 
-/** Free slots for the next few days, as the booking page itself computes them. */
-export async function freeSlots(slug: string, phoneE164: string, now: number, signal?: AbortSignal): Promise<SlotList> {
-  const linked = linkedSignal([signal], 6_000);
-  try {
-    const from = new Date(now).toISOString().slice(0, 10);
-    const to = new Date(now + 8 * 86_400_000).toISOString().slice(0, 10);
-    const res = await fetch(`${CRM_BASE}/api/booking/${encodeURIComponent(slug)}/slots?from=${from}&to=${to}`, {
-      cache: 'no-store', signal: linked.signal,
-    });
-    const j = (await res.json().catch(() => null)) as { ok?: boolean; slots?: string[] } | null;
-    if (!res.ok || !j?.ok || !Array.isArray(j.slots)) return { slots: [], text: '', error: `booking page answered ${res.status}` };
+const hm = (tz: string, d: Date) => timeFmt(tz).format(d);
 
-    // The next five days that have anything free, at most 14 slots a day.
-    const byDay = new Map<string, string[]>();
-    for (const iso of j.slots) {
-      if (new Date(iso).getTime() < now + 20 * 60_000) continue;
-      const day = dayFmt(IST).format(new Date(iso));
-      if (!byDay.has(day)) { if (byDay.size >= 5) break; byDay.set(day, []); }
-      const list = byDay.get(day)!;
-      if (list.length < 14) list.push(iso);
-    }
-    const slots = [...byDay.values()].flat();
-    const text = slots.map((iso) => `[${iso}] ${describeSlot(iso, phoneE164)}`).join('\n');
-    return { slots, text, error: null };
-  } catch (e) {
-    return { slots: [], text: '', error: e instanceof Error ? e.message : 'could not reach the booking page' };
-  } finally {
-    linked.done();
+/** Free start times as day-by-day ranges: "Fri, 5 Dec: 11:00 AM to 12:15 PM, 12:45 PM to 7:00 PM". */
+function rangesText(starts: Date[], tz: string): string[] {
+  const lines: string[] = [];
+  let day = '', parts: string[] = [], runStart: Date | null = null, prev: Date | null = null;
+  const close = () => { if (runStart && prev) parts.push(runStart.getTime() === prev.getTime() ? hm(tz, runStart) : `${hm(tz, runStart)} to ${hm(tz, prev)}`); };
+  for (const d of starts) {
+    const k = dayFmt(tz).format(d);
+    if (k !== day) { close(); if (day) lines.push(`${day}: ${parts.join(', ')}`); day = k; parts = []; runStart = d; prev = d; continue; }
+    if (prev && d.getTime() - prev.getTime() === STEP_MINUTES * 60_000) { prev = d; continue; }
+    close(); runStart = d; prev = d;
   }
+  close(); if (day) lines.push(`${day}: ${parts.join(', ')}`);
+  return lines;
+}
+
+/** "2026-12-05 13:15" (IST wall clock) for a UTC instant. */
+export function istSlotId(d: Date): string {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: IST, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(d).map((x) => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day} ${p.hour === '24' ? '00' : p.hour}:${p.minute}`;
+}
+
+/** The ISO time of a slot the brain named ("2026-12-05 13:15" IST, or an ISO time), if it is free. */
+export function matchSlot(list: SlotList, named: string): string | null {
+  const v = (named || '').trim();
+  if (!v) return null;
+  const byId = list.slots.find((iso) => istSlotId(new Date(iso)) === v.replace('T', ' ').slice(0, 16));
+  if (byId) return byId;
+  const t = Date.parse(v);
+  return Number.isNaN(t) ? null : list.slots.find((iso) => Date.parse(iso) === t) ?? null;
+}
+
+/**
+ * Times the assistant may book, from Shailen's own calendar settings (see
+ * calendar.ts): any quarter hour in his working hours, at least an hour ahead,
+ * up to 15 minutes into one other call.
+ */
+export async function freeSlots(admin: SupabaseClient, slug: string, phoneE164: string, now: number): Promise<SlotList> {
+  try {
+    const starts = freeStarts(await loadCalendar(admin, slug, now));
+    if (!starts.length) return { slots: [], text: '', error: null };
+    const lines = rangesText(starts, IST).map((l) => `${l} IST`);
+    const z = zoneOfPhone(phoneE164);
+    if (z && z.tz !== IST) lines.push('', `The same times in ${z.label}:`, ...rangesText(starts, z.tz));
+    return { slots: starts.map((d) => d.toISOString()), text: lines.join('\n'), error: null };
+  } catch (e) {
+    return { slots: [], text: '', error: e instanceof Error ? e.message : 'could not read the calendar' };
+  }
+}
+
+/** Signs a booking so the CRM allows the assistant's 15-minute grid (see the CRM's assistant-pass.ts). */
+function sign(parts: string[]): string {
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+  return createHmac('sha256', key).update(['migrizo-assistant-booking', ...parts].join('|')).digest('hex');
 }
 
 export interface BookResult { ok: boolean; reason: string | null; meetLink: string | null }
@@ -77,11 +105,14 @@ export async function bookSlot(args: {
   slug: string; slot: string; name: string; email: string; phoneE164: string; signal?: AbortSignal;
 }): Promise<BookResult> {
   try {
+    const startsAt = new Date(args.slot).toISOString();
+    const email = args.email.trim().toLowerCase();
     const res = await fetch(`${CRM_BASE}/api/booking/${encodeURIComponent(args.slug)}/create`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, cache: 'no-store',
+      method: 'POST', cache: 'no-store',
+      headers: { 'Content-Type': 'application/json', 'x-migrizo-assistant': sign([args.slug, startsAt, email]) },
       signal: args.signal ?? AbortSignal.timeout(12_000),
       body: JSON.stringify({
-        startsAt: args.slot, name: args.name, email: args.email, phone: args.phoneE164,
+        startsAt, name: args.name, email, phone: args.phoneE164,
         tz: zoneOfPhone(args.phoneE164)?.tz || IST, note: 'Booked on WhatsApp',
       }),
     });
@@ -96,10 +127,12 @@ export async function bookSlot(args: {
 
 export async function rescheduleMeeting(args: { token: string; slot: string; signal?: AbortSignal }): Promise<BookResult> {
   try {
+    const newStartsAt = new Date(args.slot).toISOString();
     const res = await fetch(`${CRM_BASE}/api/booking/manage`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, cache: 'no-store',
+      method: 'POST', cache: 'no-store',
+      headers: { 'Content-Type': 'application/json', 'x-migrizo-assistant': sign(['reschedule', args.token, newStartsAt]) },
       signal: args.signal ?? AbortSignal.timeout(12_000),
-      body: JSON.stringify({ token: args.token, action: 'reschedule', newStartsAt: args.slot }),
+      body: JSON.stringify({ token: args.token, action: 'reschedule', newStartsAt }),
     });
     const j = (await res.json().catch(() => null)) as { ok?: boolean; reason?: string } | null;
     if (res.ok && j?.ok) return { ok: true, reason: null, meetLink: null };

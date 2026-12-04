@@ -57,8 +57,25 @@ const START_DECISIONS_BEFORE_MS = 5_000;
 const THINK_TIMEOUT_MS = 16_000;
 const HOLD_RELEASE_MS = 12 * 3_600_000;
 const HOLD_EXPIRE_MS = 14 * 86_400_000;
-const FOLLOW_UP_GAPS_MS = [2 * 86_400_000, 86_400_000, 86_400_000];
-const FOLLOW_UP_TEMPLATES = ['cbr1', 'cbr2', 'cbr3'];
+// Shailen, 4 Dec 2026: booking calls with eligible and highly eligible people is the top
+// priority, so they are chased until they book or say no. The wait before each step,
+// counted from the last message either way: cbr1 2 days, cbr2 1, cbr3 1, then the
+// talent series (his own templates) 3, 4, 5 and 7 days. A talent template that is not
+// approved and synced yet is simply waited for.
+const FOLLOW_UP_GAPS_MS = [2, 1, 1, 3, 4, 5, 7].map((d) => d * 86_400_000);
+export const FOLLOW_UP_TEMPLATES = ['cbr1', 'cbr2', 'cbr3', 'talent1', 'talent2', 'talent3', 'talent4'];
+/** Templates whose {{2}} is the person's field ("cybersecurity"), not the visa. */
+const FIELD_TEMPLATES = new Set(['talent1', 'talent2', 'talent3', 'talent4']);
+/** A step the team (or anything) already sent them this recently is skipped, not repeated. */
+const ALREADY_SENT_MS = 30 * 86_400_000;
+const FOLLOW_UP_DAILY_CAP = 40;
+/** New people added to the chase each day, highly eligible first. */
+const ENROL_PER_DAY = 30;
+/** Only people quiet this long are added, so a live conversation is never interrupted. */
+const ENROL_QUIET_MS = 3 * 86_400_000;
+export const TALENT_FIELDS_KEY = 'talent_fields';
+/** What a customer says when the call should not be chased any more (Shailen, 4 Dec 2026). */
+export const NO_CHASE_RE = /\b(not interested|no interest|too (high|much|expensive|costly)|very (high|expensive|costly)|(fee|fees|price|cost|charges?) (is|are) (high|too)|expensive|costly|out of (my )?budget|not (in|within) (my )?budget|beyond (my )?budget|over (my )?budget|can'?t afford|cannot afford|unable to afford|not affordable|no budget|not now|maybe later|not looking|drop(ped)? (it|the plan|the idea)|not going ahead|don'?t want to (proceed|go ahead|continue)|no thanks|no thank you|not for me|already (applied|working with|have an? (agent|consultant))|another (consultant|agency))\b/i;
 const CROSS_ENGINE_GAP_MS = 20 * 3_600_000;
 /** Stages the assistant never writes to: the team's own clients. */
 const CLIENT_STAGES = new Set(['won', 'invoice_sent']);
@@ -105,7 +122,7 @@ interface ConvRow {
 
 export interface EngineDeps {
   think: Thinker;
-  freeSlots: (slug: string, phone: string, now: number, signal?: AbortSignal) => Promise<SlotList>;
+  freeSlots: (admin: Admin, slug: string, phone: string, now: number) => Promise<SlotList>;
   bookSlot: typeof bookSlot;
   rescheduleMeeting: typeof rescheduleMeeting;
   sendText: typeof sendText;
@@ -185,6 +202,7 @@ export async function runAssistant(opts: {
 
     // 3. Housekeeping, when there is time left.
     if (ctx.hasTime()) await releaseHolds(run).catch((e) => { report.errors.push(`holds: ${e instanceof Error ? e.message : 'failed'}`); });
+    if (ctx.hasTime() && config.followUps) await enrolEligible(run).catch((e) => { report.errors.push(`enrol: ${e instanceof Error ? e.message : 'failed'}`); });
     if (ctx.hasTime() && config.followUps) await sendFollowUps(run).catch((e) => { report.errors.push(`follow-ups: ${e instanceof Error ? e.message : 'failed'}`); });
   } finally {
     await saveIndex(durable, ws, idx).catch((e) => { report.errors.push(`index: ${e instanceof Error ? e.message : 'failed'}`); });
@@ -245,7 +263,7 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
   }
   const [files, slots, meetings] = await Promise.all([
     readFiles(admin, messages),
-    deps.freeSlots(run.config.bookingSlug, conv.phone_e164, now, run.ctx.signal),
+    deps.freeSlots(admin, run.config.bookingSlug, conv.phone_e164, now),
     meetingsFor(admin, ws, { leadId: conv.lead_id, phoneE164: conv.phone_e164, email: lead?.email ?? null }),
   ]);
   const chat: ChatContext = { now, phoneE164: conv.phone_e164, lead, state, messages, files, slots, meetings };
@@ -276,6 +294,14 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
     return;
   }
   idx.problem = null;
+
+  // Fee too high, not interested, not now: no more call-booking chasing, whatever happens next.
+  if (thought.decision.stop_chasing && !state.noChase) {
+    state.noChase = { at: new Date(now).toISOString(), why: (thought.decision.note || 'They said no to the call for now.').slice(0, 200) };
+    delete idx.followUps[conv.id];
+    (idx.chased ??= {})[conv.id] = state.noChase.at;
+    record(idx, state, { conversationId: conv.id, name, kind: 'chase stopped', note: `No more call follow-ups: ${state.noChase.why}` }, state.noChase.at);
+  }
 
   const checked = checkDecision(thought.decision, chat);
   if (checked.kind === 'handoff') {
@@ -532,7 +558,7 @@ async function carryOut(
       }
       // The strongest profiles are starred, so the Hot & Spotlight series keeps educating them.
       if (v === 'gtv_high') await durable.from('relay_conversations').update({ spotlight: true }).eq('id', conv.id);
-      if (v === 'gtv' || v === 'gtv_high') {
+      if ((v === 'gtv' || v === 'gtv_high') && !state.noChase) {
         state.linkAt = at;
         idx.followUps[conv.id] = { since: at, step: 0, name, phone: conv.phone_e164, leadId: conv.lead_id };
       }
@@ -623,73 +649,202 @@ export async function resumeChat(admin: Admin, conversationId: string, state: Ai
 
 // ---- making sure eligible people book -------------------------------------------
 
+const istDay = (now: number) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(now));
+const istHour = (now: number) => Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: 'numeric', hour12: false }).format(new Date(now)));
+
+/** A chunked `in` filter: PostgREST URLs get too long past a few hundred ids. */
+async function inChunks<T>(ids: string[], size: number, read: (chunk: string[]) => PromiseLike<{ data: unknown; error: { message: string } | null }>): Promise<T[]> {
+  const out: T[] = [];
+  const parts: string[][] = [];
+  for (let i = 0; i < ids.length; i += size) parts.push(ids.slice(i, i + size));
+  for (const r of await Promise.all(parts.map((c) => read(c)))) {
+    if (r.error) throw new Error(r.error.message);
+    out.push(...((r.data || []) as T[]));
+  }
+  return out;
+}
+
+/**
+ * Once a day, adds eligible and highly eligible people who sent a CV, have no call
+ * booked or held, and have gone quiet, to the call-booking chase (Shailen, 4 Dec 2026).
+ * Highly eligible first. Never someone who said no (fee, not interested, not now),
+ * someone a human switched the assistant off for, or someone already chased.
+ */
+async function enrolEligible(run: Run): Promise<void> {
+  const { admin, ws, now, idx, ctx } = run;
+  const today = istDay(now);
+  const hour = istHour(now);
+  if (idx.enrolledOn === today || hour < 10 || hour >= 19 || ctx.elapsedMs() > 8_000) return;
+  idx.enrolledOn = today;
+  const chased = (idx.chased ??= {});
+  const since = new Date(now - 150 * 86_400_000).toISOString();
+
+  // Who sent a document (a CV) in the last five months.
+  const { data: docRows, error: docErr } = await admin.from('relay_messages').select('conversation_id')
+    .eq('workspace_id', ws).eq('direction', 'in').eq('media_type', 'document').gte('created_at', since).limit(5000);
+  if (docErr) throw new Error(docErr.message);
+  const convIds = [...new Set(((docRows || []) as { conversation_id: string }[]).map((r) => r.conversation_id))]
+    .filter((id) => !idx.followUps[id] && !chased[id]);
+  if (!convIds.length) return;
+
+  type Conv = { id: string; lead_id: string | null; phone_e164: string; last_inbound_at: string | null; last_message_at: string | null };
+  const convs = (await inChunks<Conv>(convIds, 150, (c) => admin.from('relay_conversations')
+    .select('id, lead_id, phone_e164, last_inbound_at, last_message_at').in('id', c)))
+    .filter((c) => c.lead_id && now - ms(c.last_message_at) >= ENROL_QUIET_MS);
+  const leadIds = [...new Set(convs.map((c) => c.lead_id as string))];
+  if (!leadIds.length) return;
+
+  type Lead = { id: string; full_name: string | null; eligibility: string | null; stage: string | null; retired_at: string | null };
+  const [leads, meetings, supp] = await Promise.all([
+    inChunks<Lead>(leadIds, 150, (c) => admin.from('leads').select('id, full_name, eligibility, stage, retired_at')
+      .in('id', c).in('eligibility', ['eligible', 'highly_eligible'])),
+    inChunks<{ lead_id: string }>(leadIds, 150, (c) => admin.from('meetings').select('lead_id')
+      .eq('workspace_id', ws).in('lead_id', c).in('status', ['upcoming', 'completed'])),
+    admin.from('relay_suppressions').select('phone_e164').eq('workspace_id', ws).limit(5000),
+  ]);
+  const met = new Set(meetings.map((m) => m.lead_id));
+  const stopped = new Set(((supp.data || []) as { phone_e164: string }[]).map((r) => r.phone_e164));
+  const leadById = new Map(leads.filter((l) => !met.has(l.id) && !l.retired_at && !CLOSED_STAGES.has((l.stage || '').toLowerCase())).map((l) => [l.id, l]));
+
+  // One chat per person (the newest), highly eligible first, then the most recently active.
+  const byLead = new Map<string, Conv>();
+  for (const c of convs) {
+    if (!leadById.has(c.lead_id as string) || stopped.has(c.phone_e164)) continue;
+    const prev = byLead.get(c.lead_id as string);
+    if (!prev || ms(c.last_message_at) > ms(prev.last_message_at)) byLead.set(c.lead_id as string, c);
+  }
+  const rank = (c: Conv) => (leadById.get(c.lead_id as string)!.eligibility === 'highly_eligible' ? 0 : 1);
+  const picks = [...byLead.values()].sort((a, b) => rank(a) - rank(b) || ms(b.last_inbound_at) - ms(a.last_inbound_at)).slice(0, ENROL_PER_DAY * 2);
+  if (!picks.length) return;
+
+  // Anyone who said no anywhere in the chat is left alone.
+  const said = await inChunks<{ conversation_id: string; body: string | null }>(picks.map((c) => c.id), 60, (c) => admin.from('relay_messages')
+    .select('conversation_id, body').in('conversation_id', c).eq('direction', 'in').not('body', 'is', null).limit(4000));
+  const saidNo = new Set(said.filter((m) => NO_CHASE_RE.test(m.body || '')).map((m) => m.conversation_id));
+  const states = await loadStates(admin, ws, picks.map((c) => c.id));
+
+  const at = new Date(now).toISOString();
+  let added = 0;
+  for (const c of picks) {
+    if (added >= ENROL_PER_DAY) break;
+    const st = states.get(c.id);
+    if (st?.status === 'off' || st?.noChase) { chased[c.id] = at; continue; }
+    if (saidNo.has(c.id)) { chased[c.id] = at; continue; }
+    const lead = leadById.get(c.lead_id as string)!;
+    // Backdated so the first step is due now: they have been quiet three days already.
+    idx.followUps[c.id] = { since: new Date(now - FOLLOW_UP_GAPS_MS[0]).toISOString(), step: 0, name: lead.full_name || 'Customer', phone: c.phone_e164, leadId: c.lead_id };
+    added++;
+  }
+  if (added) {
+    idx.activity.push({ at, conversationId: '', name: 'Call-booking chase', kind: 'enrolled', note: `${added} eligible people who have not booked a call were added to the follow-ups.` });
+    idx.activity = idx.activity.slice(-300);
+  }
+}
+
 async function sendFollowUps(run: Run): Promise<void> {
   const { admin, durable, ws, now, idx, ctx, report } = run;
-  const hourIst = Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: 'numeric', hour12: false }).format(new Date(now)));
+  const hourIst = istHour(now);
   if (hourIst < 10 || hourIst >= 19) return;
-  const due = Object.entries(idx.followUps).filter(([, f]) => now - Math.max(ms(f.since), ms(f.lastAt)) >= FOLLOW_UP_GAPS_MS[Math.min(f.step, 2)]).slice(0, 5);
+  const today = istDay(now);
+  if (idx.followSent?.day !== today) idx.followSent = { day: today, n: 0 };
+  if (idx.followSent.n >= FOLLOW_UP_DAILY_CAP) return;
+  const chased = (idx.chased ??= {});
+  const gap = (step: number) => FOLLOW_UP_GAPS_MS[Math.min(step, FOLLOW_UP_GAPS_MS.length - 1)];
+  const due = Object.entries(idx.followUps).filter(([, f]) => now - Math.max(ms(f.since), ms(f.lastAt)) >= gap(f.step)).slice(0, 5);
   if (!due.length) return;
   const ids = due.map(([id]) => id);
-  const [convRes, eco, autoRes] = await Promise.all([
+  const oldestSince = new Date(Math.min(...due.map(([, f]) => ms(f.since)))).toISOString();
+  const [convRes, eco, autoRes, tplRes, sentRes, saidRes, fieldsRes] = await Promise.all([
     admin.from('relay_conversations').select('id, lead_id, phone_e164, last_inbound_at, last_message_at, last_direction').in('id', ids),
     ecosystemStatesByConv(admin, ids, now),
     admin.from('relay_messages').select('conversation_id').in('conversation_id', ids).eq('direction', 'out').is('sent_by', null)
       .neq('status', 'failed').gte('created_at', new Date(now - CROSS_ENGINE_GAP_MS).toISOString()).limit(200),
+    admin.from('relay_templates').select('name').eq('workspace_id', ws).in('name', FOLLOW_UP_TEMPLATES),
+    admin.from('relay_messages').select('conversation_id, template_name').in('conversation_id', ids).eq('direction', 'out')
+      .in('template_name', FOLLOW_UP_TEMPLATES).neq('status', 'failed').gte('created_at', new Date(now - ALREADY_SENT_MS).toISOString()).limit(500),
+    admin.from('relay_messages').select('conversation_id, body').in('conversation_id', ids).eq('direction', 'in')
+      .gte('created_at', oldestSince).not('body', 'is', null).limit(1000),
+    admin.from('relay_settings').select('value').eq('workspace_id', ws).eq('key', TALENT_FIELDS_KEY).maybeSingle(),
   ]);
   const convById = new Map(((convRes.data || []) as ConvRow[]).map((c) => [c.id, c]));
   const recentlyAutomated = new Set(((autoRes.data || []) as { conversation_id: string }[]).map((m) => m.conversation_id));
+  const ready = new Set(((tplRes.data || []) as { name: string }[]).map((t) => t.name));
+  const alreadySent = new Set(((sentRes.data || []) as { conversation_id: string; template_name: string }[]).map((m) => `${m.conversation_id}|${m.template_name}`));
+  const said = (saidRes.data || []) as { conversation_id: string; body: string }[];
+  let fields: Record<string, string> = {};
+  try {
+    const raw = (fieldsRes.data as { value: unknown } | null)?.value;
+    fields = (typeof raw === 'string' ? JSON.parse(raw) : raw || {}) as Record<string, string>;
+  } catch { fields = {}; }
 
   for (const [id, f] of due) {
-    if (!ctx.hasTime()) return;
+    if (!ctx.hasTime() || idx.followSent.n >= FOLLOW_UP_DAILY_CAP) return;
     const at = new Date(now).toISOString();
     const conv = convById.get(id);
-    const drop = async (why: string) => {
+    const end = async (why: string, noChase = false) => {
       delete idx.followUps[id];
+      chased[id] = at;
       const s = await loadState(admin, ws, id);
+      if (noChase && !s.noChase) s.noChase = { at, why };
       record(idx, s, { conversationId: id, name: f.name, kind: 'follow-ups ended', note: why }, at);
       await saveState(durable, ws, id, s);
     };
-    if (!conv || f.step >= FOLLOW_UP_TEMPLATES.length) { delete idx.followUps[id]; continue; }
+    if (!conv) { delete idx.followUps[id]; continue; }
+
+    // Steps they already got (from the team or earlier) are not repeated.
+    while (f.step < FOLLOW_UP_TEMPLATES.length && alreadySent.has(`${id}|${FOLLOW_UP_TEMPLATES[f.step]}`)) f.step += 1;
+    if (f.step >= FOLLOW_UP_TEMPLATES.length) { await end('The call-booking follow-ups are finished.'); continue; }
+    const template = FOLLOW_UP_TEMPLATES[f.step];
 
     const [state, leadRes, suppRes, meetings] = await Promise.all([
       loadState(admin, ws, id),
-      conv.lead_id ? admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source, retired_at').eq('id', conv.lead_id).maybeSingle() : Promise.resolve({ data: null }),
+      conv.lead_id ? admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source, retired_at, industry').eq('id', conv.lead_id).maybeSingle() : Promise.resolve({ data: null }),
       admin.from('relay_suppressions').select('id').eq('workspace_id', ws).eq('phone_e164', conv.phone_e164).limit(1),
       meetingsFor(admin, ws, { leadId: conv.lead_id, phoneE164: conv.phone_e164, email: null }),
     ]);
-    const lead = leadRes.data as (LeadFacts & { retired_at?: string | null }) | null;
+    const lead = leadRes.data as (LeadFacts & { retired_at?: string | null; industry?: string | null }) | null;
+    if (state.noChase) { await end(`They said no to the call: ${state.noChase.why}`); continue; }
+    if (state.status === 'off') { await end('A teammate switched the assistant off in this chat.'); continue; }
     if (state.status !== 'active' || state.plan) continue;                         // a human has it, or a reply is mid-flight
-    if ((suppRes.data || []).length) { await drop('They said STOP.'); continue; }
-    if (lead && (CLOSED_STAGES.has((lead.stage || '').toLowerCase()) || lead.retired_at)) { await drop(`Their stage is now ${lead.stage || 'closed'}.`); continue; }
-    const booked = meetings.find((m) => ['upcoming', 'completed'].includes(m.status) && ms(m.created_at) >= ms(f.since) - 3_600_000);
+    if ((suppRes.data || []).length) { await end('They said STOP.'); continue; }
+    if (lead && (CLOSED_STAGES.has((lead.stage || '').toLowerCase()) || lead.retired_at)) { await end(`Their stage is now ${lead.stage || 'closed'}.`); continue; }
+    if (lead && lead.eligibility && !['eligible', 'highly_eligible'].includes(lead.eligibility)) { await end(`Their eligibility is now ${lead.eligibility}.`); continue; }
+    const no = said.find((m) => m.conversation_id === id && NO_CHASE_RE.test(m.body || ''));
+    if (no) { await end(`They said "${(no.body || '').slice(0, 80)}", so no more call follow-ups.`, true); continue; }
+    const booked = meetings.find((m) => ['upcoming', 'completed'].includes(m.status) && ms(m.created_at) >= ms(f.since) - 3_600_000)
+      || meetings.find((m) => m.status === 'upcoming');
     if (booked) {
       delete idx.followUps[id];
+      chased[id] = at;
       state.meetingStart = booked.starts_at; state.meetingSeenAt = at;
       record(idx, state, { conversationId: id, name: f.name, kind: 'booked', note: `They booked a call for ${describeSlot(booked.starts_at, conv.phone_e164)}.` }, at);
       await saveState(durable, ws, id, state);
       continue;
     }
+    if (!ready.has(template)) continue;                                            // not approved and synced yet: wait for it
     // The clock runs from the last message either way: a live conversation is never interrupted.
     const quietSince = Math.max(ms(f.since), ms(f.lastAt), ms(conv.last_message_at));
-    if (now - quietSince < FOLLOW_UP_GAPS_MS[Math.min(f.step, 2)]) continue;
+    if (now - quietSince < gap(f.step)) continue;
     if (heldByEcosystem(eco.get(id), now) || recentlyAutomated.has(id)) continue;
 
+    const field = fields[conv.lead_id || ''] || (lead?.industry === 'research' ? 'research' : 'technology');
     const r = await sendTemplateToLead(admin, {
       workspaceId: ws, conversationId: id, phoneE164: conv.phone_e164,
-      templateName: FOLLOW_UP_TEMPLATES[f.step], language: 'en',
+      templateName: template, language: 'en',
       lead: { full_name: lead?.full_name ?? null, visa_type: lead?.visa_type ?? null },
+      values: FIELD_TEMPLATES.has(template) ? [firstNameOf(lead?.full_name), field] : undefined,
     }, ctx);
     if (r.timedOut) continue;
     if (r.ok) {
       f.step += 1; f.lastAt = at; f.fails = 0;
+      idx.followSent.n += 1;
       report.followUps++;
-      record(idx, state, { conversationId: id, name: f.name, kind: 'follow-up', note: `Call-booking follow-up ${f.step} of 3 sent.` }, at);
+      record(idx, state, { conversationId: id, name: f.name, kind: 'follow-up', note: `Call-booking follow-up sent (${template}, ${f.step} of ${FOLLOW_UP_TEMPLATES.length}).` }, at);
       await saveState(durable, ws, id, state);
-      if (f.step >= FOLLOW_UP_TEMPLATES.length) delete idx.followUps[id];
+      if (f.step >= FOLLOW_UP_TEMPLATES.length) { delete idx.followUps[id]; chased[id] = at; }
     } else {
       f.fails = (f.fails || 0) + 1; f.lastAt = at;
-      if (f.fails >= 2) await drop(`The follow-up could not be sent (${r.error || 'unknown'}).`);
+      if (f.fails >= 2) await end(`The follow-up could not be sent (${r.error || 'unknown'}).`);
     }
   }
 }
-

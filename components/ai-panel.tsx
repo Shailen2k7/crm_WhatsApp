@@ -167,7 +167,7 @@ export function AiPanel({ isMobile, onOpenChat }: { isMobile: boolean; onOpenCha
             <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ fontSize: 13, fontWeight: 650, color: 'var(--ink)' }}>Call-booking follow-ups</div>
               <div style={{ fontSize: 12, color: 'var(--muted)', lineHeight: 1.5, marginTop: 2 }}>
-                Eligible people who have not booked get cbr1 after 2 quiet days, then cbr2 and cbr3 a day apart, 10am–7pm IST. {ov.followUpsWaiting ? `${num(ov.followUpsWaiting)} waiting.` : ''}
+                Eligible and highly eligible people who have not booked a call are chased until they book or say no: cbr1, cbr2, cbr3, then talent1 to talent4 (once approved), 10am–7pm IST, up to 40 a day. Up to 30 quiet eligible people with a CV are added each day. {ov.followUpsWaiting ? `${num(ov.followUpsWaiting)} waiting.` : ''}
               </div>
             </div>
             <Toggle on={ov.config.followUps} disabled={!ov.isAdmin || busy === 'followups'} label="Call-booking follow-ups" onClick={() => post('followups', { action: 'followups', enabled: !ov.config.followUps })} />

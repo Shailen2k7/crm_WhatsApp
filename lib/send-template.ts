@@ -32,6 +32,8 @@ export async function sendTemplateToLead(
     templateName: string;
     language: string;
     lead: { full_name?: string | null; visa_type?: string | null };
+    /** Exact values for {{1}}, {{2}}…, when the template's variables are not the usual name / visa. */
+    values?: string[];
   },
   /** The automation run, when called from one: bounds the provider call and caches wording. */
   ctx?: RunContext,
@@ -39,7 +41,7 @@ export async function sendTemplateToLead(
   const { workspaceId: ws, conversationId, phoneE164, templateName, language, lead } = args;
   const limits: CallLimits | undefined = ctx ? { timeoutMs: CALL_TIMEOUT_MS, signal: ctx.signal } : undefined;
 
-  const candidates = [firstNameOf(lead.full_name), visaLabelOf(lead.visa_type), 'Migrizo'];
+  const candidates = args.values?.length ? args.values : [firstNameOf(lead.full_name), visaLabelOf(lead.visa_type), 'Migrizo'];
   const pad = (n: number) => Array.from({ length: n }, (_, i) => candidates[i] || candidates[0] || 'Migrizo');
 
   // A run sending twenty C1s used to read the same template row twenty times.

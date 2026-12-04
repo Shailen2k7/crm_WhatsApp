@@ -24,7 +24,7 @@ export interface AiConfig {
   activatedAt: string | null;
   /** Whose CRM booking page the assistant books on. */
   bookingSlug: string;
-  /** Send the call-booking follow-ups (cbr1–cbr3) to eligible people who have not booked. */
+  /** Chase eligible and highly eligible people who have not booked a call (cbr1–cbr3, then talent1–talent4). */
   followUps: boolean;
 }
 export const DEFAULT_CONFIG: AiConfig = { enabled: false, activatedAt: null, bookingSlug: 'shailen', followUps: true };
@@ -63,6 +63,8 @@ export interface AiState {
   meetingSeenAt?: string;
   /** A slot that turned out to be taken, so the next decision offers another. */
   slotTaken?: string;
+  /** They said the fee is too high, not interested, not now…: never chased for a call again. */
+  noChase?: { at: string; why: string };
   log: { at: string; kind: string; note: string }[];
 }
 export const freshState = (): AiState => ({ status: 'active', log: [] });
@@ -76,6 +78,12 @@ export interface AiIndex {
   activity: ActivityEntry[];
   /** Something that stops the assistant altogether (a rejected key), shown on the page. */
   problem?: { at: string; text: string } | null;
+  /** Chats whose call-booking chase has ended (series done or stopped), so they are not enrolled again. */
+  chased?: Record<string, string>;
+  /** The IST day the daily enrolment of eligible people last ran. */
+  enrolledOn?: string;
+  /** Call-booking follow-ups sent on one IST day, for the daily cap. */
+  followSent?: { day: string; n: number };
 }
 const emptyIndex = (): AiIndex => ({ holds: {}, followUps: {}, activity: [] });
 const ACTIVITY_KEEP = 300;

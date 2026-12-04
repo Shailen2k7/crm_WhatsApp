@@ -604,6 +604,27 @@ async function recentlyMessaged(admin: Admin, ws: string, now: number): Promise<
 }
 
 // =============================================================================
+// THE ASSISTANT'S CALL CHASE (Shailen, 4 Dec 2026). Eligible and highly
+// eligible people the assistant is chasing for a call (ai_index.followUps) are
+// held by the cold chase and the HS nurture, so nobody gets both at once. They
+// return to those series once the call chase ends.
+// =============================================================================
+async function chasedByAssistant(admin: Admin, ws: string): Promise<{ phones: Set<string>; leads: Set<string> }> {
+  const phones = new Set<string>();
+  const leads = new Set<string>();
+  const { data } = await admin.from('relay_settings').select('value').eq('workspace_id', ws).eq('key', 'ai_index').maybeSingle();
+  try {
+    const raw = (data as { value: unknown } | null)?.value;
+    const idx = (typeof raw === 'string' ? JSON.parse(raw) : raw) as { followUps?: Record<string, { phone?: string; leadId?: string | null }> } | null;
+    for (const f of Object.values(idx?.followUps || {})) {
+      if (f.phone) phones.add(f.phone);
+      if (f.leadId) leads.add(f.leadId);
+    }
+  } catch { /* unreadable index: hold nobody */ }
+  return { phones, leads };
+}
+
+// =============================================================================
 // THE CHASE PASS. Reads everything in a few batched round trips, asks the pure
 // planner who is due, records the people who are out for good, and sends.
 // =============================================================================
@@ -871,6 +892,16 @@ async function runNurture(
     }
   }
 
+  {
+    // The assistant is chasing them for a call: the call chase goes alone.
+    const chasing = jobs.length ? await chasedByAssistant(admin, rule.ws) : { phones: new Set<string>(), leads: new Set<string>() };
+    const held = jobs.filter((j) => chasing.phones.has(j.phoneE164) || chasing.leads.has(j.leadId));
+    if (held.length) {
+      for (const j of held) skipped.push(`${j.name || j.phoneE164} ${j.key}: held — the assistant is chasing them for a call`);
+      jobs = jobs.filter((j) => !held.includes(j));
+    }
+  }
+
   // ---- one cap for the whole engine, counted across all eight steps ----------
   if (rule.dailyCap > 0 && jobs.length) {
     const count = (sentTodayRes as { count: number | null }).count;
@@ -970,6 +1001,16 @@ async function runCold(
     const held = jobs.filter((j) => recent.phones.has(j.phoneE164) || recent.leads.has(j.leadId));
     if (held.length) {
       for (const j of held) skipped.push(`${j.name || j.phoneE164} ${j.key}: held — got an automated message in the last 20h`);
+      jobs = jobs.filter((j) => !held.includes(j));
+    }
+  }
+
+  {
+    // The assistant is chasing them for a call: the call chase goes alone.
+    const chasing = jobs.length ? await chasedByAssistant(admin, rule.ws) : { phones: new Set<string>(), leads: new Set<string>() };
+    const held = jobs.filter((j) => chasing.phones.has(j.phoneE164) || chasing.leads.has(j.leadId));
+    if (held.length) {
+      for (const j of held) skipped.push(`${j.name || j.phoneE164} ${j.key}: held — the assistant is chasing them for a call`);
       jobs = jobs.filter((j) => !held.includes(j));
     }
   }

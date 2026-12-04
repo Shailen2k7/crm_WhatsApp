@@ -9,7 +9,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { ALLOWED_LINK_HOSTS, PLAYBOOK } from './playbook';
 import type { MeetingLite, SlotList } from './booking';
-import { describeSlot } from './booking';
+import { describeSlot, matchSlot } from './booking';
 import type { AiState } from './store';
 
 export const AI_MODEL = 'claude-opus-5-5';
@@ -62,13 +62,15 @@ export interface Decision {
   slot: string;
   email: string;
   handoff_reason: string;
+  /** They said the fee is too high, not interested, not now…: never chase them for a call again. */
+  stop_chasing: boolean;
   note: string;
 }
 
 const DECISION_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['action', 'messages', 'verdict', 'slot', 'email', 'handoff_reason', 'note'],
+  required: ['action', 'messages', 'verdict', 'slot', 'email', 'handoff_reason', 'stop_chasing', 'note'],
   properties: {
     action: { type: 'string', enum: ['reply', 'verdict', 'book', 'handoff', 'wait'] },
     messages: { type: 'array', items: { type: 'string' } },
@@ -76,6 +78,7 @@ const DECISION_SCHEMA = {
     slot: { type: 'string' },
     email: { type: 'string' },
     handoff_reason: { type: 'string' },
+    stop_chasing: { type: 'boolean' },
     note: { type: 'string' },
   },
 } as const;
@@ -151,12 +154,14 @@ export function buildPrompt(ctx: ChatContext): Anthropic.Beta.BetaContentBlockPa
     `Call booked: ${upcoming.length ? upcoming.map((m) => describeSlot(m.starts_at, ctx.phoneE164)).join('; ') : 'none'}.`,
     `Calls already held: ${held.length ? held.map((m) => describeSlot(m.starts_at, ctx.phoneE164)).join('; ') : 'none'}.`,
     missed.length ? `Calls they missed: ${missed.map((m) => describeSlot(m.starts_at, ctx.phoneE164)).join('; ')}.` : '',
-    state.slotTaken ? `The slot ${describeSlot(state.slotTaken, ctx.phoneE164)} was taken by someone else a moment ago; offer other times.` : '',
+    state.slotTaken ? `${describeSlot(state.slotTaken, ctx.phoneE164)} was taken by someone else a moment ago: tell them, and offer the two free times nearest to it.` : '',
   ].filter(Boolean).join('\n');
 
   const slotText = slots.error
-    ? 'The calendar could not be read just now. Do not offer or book specific times; share the booking link instead.'
-    : slots.slots.length ? slots.text : 'No free slots in the next few days. Share the booking link instead.';
+    ? 'The calendar could not be read just now. Do not book; ask which day and time suits them, and say you will confirm shortly.'
+    : slots.slots.length
+      ? `Any quarter hour (:00, :15, :30, :45) inside these ranges can be booked; nothing outside them can.\n${slots.text}`
+      : 'Nothing is free in the next few days. Share the booking link instead.';
 
   const blocks: Anthropic.Beta.BetaContentBlockParam[] = [];
   const fileNotes: string[] = [];
@@ -186,7 +191,7 @@ export function buildPrompt(ctx: ChatContext): Anthropic.Beta.BetaContentBlockPa
     text: [
       '# What we know', facts,
       '# Files they sent', fileNotes.length ? fileNotes.join('\n\n') : 'None.',
-      '# Free call slots (slot id in square brackets)', slotText,
+      "# Shailen's calendar: times that can be booked", slotText,
       '# The conversation (oldest first)', transcript(ctx.messages),
       'Decide the next step for this chat and return the JSON object.',
     ].join('\n\n'),
@@ -233,6 +238,7 @@ export const think: Thinker = async (ctx, opts) => {
         verdict: (d.verdict || 'none') as DecisionVerdict,
         slot: typeof d.slot === 'string' ? d.slot : '',
         email: typeof d.email === 'string' ? d.email : '',
+        stop_chasing: d.stop_chasing === true,
         handoff_reason: typeof d.handoff_reason === 'string' ? d.handoff_reason : '',
         note: typeof d.note === 'string' ? d.note : '',
       },
@@ -325,13 +331,14 @@ export function checkDecision(d: Decision, ctx: ChatContext): Checked {
   }
 
   if (d.action === 'book') {
-    if (!ctx.slots.slots.includes(d.slot)) return handoff('The assistant tried to book a time that is not free on the calendar.');
+    const slot = matchSlot(ctx.slots, d.slot);
+    if (!slot) return handoff(`The assistant tried to book a time that is not free on the calendar (${d.slot || 'no time given'}).`);
     const email = (ctx.lead?.email || d.email || '').trim().toLowerCase();
     if (!EMAIL_RE.test(email)) return handoff('The assistant tried to book a call without an email address for the invite.');
     if (!messages.length) return handoff('The assistant booked a call but wrote no confirmation.');
     const upcoming = ctx.meetings.filter((m) => m.status === 'upcoming' && new Date(m.starts_at).getTime() > ctx.now);
     if (upcoming.length > 1) return handoff('This person has more than one upcoming call; a human should sort it out.');
-    return { kind: 'book', slot: d.slot, email, reschedule: upcoming.length === 1, messages, note };
+    return { kind: 'book', slot, email, reschedule: upcoming.length === 1, messages, note };
   }
 
   return handoff('The assistant returned an unknown action.');
