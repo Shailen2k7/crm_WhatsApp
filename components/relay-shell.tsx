@@ -245,19 +245,64 @@ export function RelayShell({
   // ---- conversations + live updates ----------------------------------------
   useEffect(() => {
     let cancelled = false;
-    // Snapshot from the database — also the catch-up after any realtime gap,
-    // because events missed while a phone slept are gone and only a refetch
-    // can bring the unread counts and previews back to the truth.
-    const loadConversations = async () => {
-      const { data } = await supabase
-        .from('relay_conversations')
-        .select('*')
-        .eq('workspace_id', workspace.id)
-        .order('last_message_at', { ascending: false, nullsFirst: false })
-        .limit(1000);
-      if (!cancelled && data) setConversations(data as RelayConversation[]);
+    // The database hands back at most 1000 rows per request, so a single
+    // query silently dropped every chat older than the newest 1000 (about ten
+    // days of chats). Load ALL of them: newest page first so the inbox shows
+    // at once, then the older pages behind it.
+    const PAGE = 1000;
+    const page = (from: number) => supabase
+      .from('relay_conversations')
+      .select('*')
+      .eq('workspace_id', workspace.id)
+      .order('last_message_at', { ascending: false, nullsFirst: false })
+      .order('id', { ascending: true })
+      .range(from, from + PAGE - 1);
+    const loadAllConversations = async () => {
+      // Newest page straight away, so the inbox appears at once.
+      const { data: first } = await page(0);
+      if (cancelled || !first) return;
+      setConversations(first as RelayConversation[]);
+      if (first.length < PAGE) return;
+
+      // Older pages behind it, the same way the leads list loads: each page
+      // waits for an idle moment, and ONE state update at the end so the list
+      // is not re-merged per page under the user's finger.
+      const idle = () => new Promise<void>((resolve) => {
+        const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => void }).requestIdleCallback;
+        if (ric) ric(() => resolve(), { timeout: 3000 });
+        else setTimeout(resolve, 600);
+      });
+      const older: RelayConversation[] = [];
+      for (let from = PAGE; from < 40 * PAGE; from += PAGE) {
+        await idle();
+        if (cancelled) return;
+        const { data, error } = await page(from);
+        if (error || !data || data.length === 0) break;
+        older.push(...(data as RelayConversation[]));
+        if (data.length < PAGE) break;
+      }
+      if (cancelled || older.length === 0) return;
+      // Anything already in the list (newest page, or live updates since) wins.
+      setConversations((prev) => {
+        const seen = new Set(prev.map((c) => c.id));
+        const fresh = older.filter((c) => !seen.has(c.id));
+        return fresh.length ? [...prev, ...fresh] : prev;
+      });
     };
-    loadConversations();
+    // Catch-up after a realtime gap: events missed while a phone slept are
+    // gone, so refetch to bring unread counts and previews back to the truth.
+    // Only the newest page can have changed while we were away, so refresh
+    // that and keep the older chats as they are.
+    const refreshRecent = async () => {
+      const { data } = await page(0);
+      if (cancelled || !data) return;
+      const fresh = data as RelayConversation[];
+      setConversations((prev) => {
+        const seen = new Set(fresh.map((c) => c.id));
+        return [...fresh, ...prev.filter((c) => !seen.has(c.id))];
+      });
+    };
+    loadAllConversations();
 
     const close = openLiveChannel(
       supabase,
@@ -282,7 +327,7 @@ export function RelayShell({
           });
         }
       ),
-      loadConversations,
+      refreshRecent,
     );
 
     return () => { cancelled = true; close(); };
