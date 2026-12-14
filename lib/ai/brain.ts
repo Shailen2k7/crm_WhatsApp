@@ -57,7 +57,7 @@ export interface ChatContext {
 const AUSTRALIA_FORM_RE = /australian\s+pr\b/i;
 
 /** An Australia lead: tagged by the CRM, or their ad-form message is the Australian PR form. */
-export function isAustraliaChat(lead: Pick<LeadFacts, 'tags'> | null, messages: Pick<ChatMessage, 'direction' | 'body'>[]): boolean {
+export function isAustraliaChat(lead: Pick<LeadFacts, 'tags'> | null, messages: Pick<ChatMessage, 'direction' | 'body' | 'template_values'>[]): boolean {
   if ((lead?.tags || []).includes('australia')) return true;
   return messages.some((m) => m.direction === 'in' && AUSTRALIA_FORM_RE.test(m.body || ''));
 }
@@ -76,13 +76,15 @@ export interface Decision {
   handoff_reason: string;
   /** They said the fee is too high, not interested, not now…: never chase them for a call again. */
   stop_chasing: boolean;
+  /** Something a person must do, sent to Shailen's phone while the assistant still replies (14 Dec 2026). */
+  alert?: string;
   note: string;
 }
 
 const DECISION_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['action', 'messages', 'verdict', 'slot', 'email', 'handoff_reason', 'stop_chasing', 'note'],
+  required: ['action', 'messages', 'verdict', 'slot', 'email', 'handoff_reason', 'stop_chasing', 'alert', 'note'],
   properties: {
     action: { type: 'string', enum: ['reply', 'verdict', 'book', 'handoff', 'wait'] },
     messages: { type: 'array', items: { type: 'string' } },
@@ -91,6 +93,7 @@ const DECISION_SCHEMA = {
     email: { type: 'string' },
     handoff_reason: { type: 'string' },
     stop_chasing: { type: 'boolean' },
+    alert: { type: 'string' },
     note: { type: 'string' },
   },
 } as const;
@@ -255,6 +258,7 @@ export const think: Thinker = async (ctx, opts) => {
         email: typeof d.email === 'string' ? d.email : '',
         stop_chasing: d.stop_chasing === true,
         handoff_reason: typeof d.handoff_reason === 'string' ? d.handoff_reason : '',
+        alert: typeof d.alert === 'string' ? d.alert : '',
         note: typeof d.note === 'string' ? d.note : '',
       },
       usage: {
@@ -305,11 +309,25 @@ function badLink(text: string): string | null {
 }
 
 export type Checked =
-  | { kind: 'reply'; messages: string[]; note: string }
-  | { kind: 'verdict'; verdict: Exclude<DecisionVerdict, 'none'>; messages: string[]; note: string }
-  | { kind: 'book'; slot: string; email: string; reschedule: boolean; messages: string[]; note: string }
+  | { kind: 'reply'; messages: string[]; note: string; alert?: string }
+  | { kind: 'verdict'; verdict: Exclude<DecisionVerdict, 'none'>; messages: string[]; note: string; alert?: string }
+  | { kind: 'book'; slot: string; email: string; reschedule: boolean; messages: string[]; note: string; alert?: string }
   | { kind: 'wait'; note: string }
   | { kind: 'handoff'; reason: string };
+
+const firstName = (full: string | null | undefined): string => {
+  const w = (full || '').trim().split(/\s+/)[0] || '';
+  return /^[A-Za-z][A-Za-z'.-]{1,}$/.test(w) ? w.charAt(0).toUpperCase() + w.slice(1).toLowerCase() : '';
+};
+
+/** The free times closest to the one they asked for (all free times when it cannot be read). */
+export function nearestSlots(list: SlotList, named: string, n: number): string[] {
+  const v = (named || '').trim();
+  const asked = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}$/.test(v) ? Date.parse(`${v.replace(' ', 'T')}:00+05:30`) : Date.parse(v);
+  const free = [...list.slots];
+  if (!Number.isNaN(asked)) free.sort((a, b) => Math.abs(Date.parse(a) - asked) - Math.abs(Date.parse(b) - asked));
+  return free.slice(0, n).sort();
+}
 
 /** Turns Claude's answer into something the engine may act on, or a hand-over. */
 export function checkDecision(d: Decision, ctx: ChatContext): Checked {
@@ -327,34 +345,50 @@ export function checkDecision(d: Decision, ctx: ChatContext): Checked {
     if (/\{\{(?!MEET_LINK\}\})/.test(m)) return handoff('The draft reply contained an unfilled blank.');
   }
   const note = d.note.trim().slice(0, 300);
+  const alert = (d.alert || '').trim().slice(0, 300) || undefined;
+  // A safe reply in place of a hand-over, so the customer is never left waiting (Shailen, 14 Dec 2026).
+  const first = firstName(ctx.lead?.full_name);
+  const instead = (text: string, why: string): Checked => ({ kind: 'reply', messages: [text], note: `${why} ${note}`.trim().slice(0, 300), alert });
+  const reviewCall = () => instead(
+    `Thank you${first ? `, ${first}` : ''}. Your profile needs a closer look, so Shailen will review it with you personally on a free 30-minute call. What day and time suits you?`,
+    'A verdict here would be a guess or was already given: offered a profile-review call instead.');
 
   if (d.action === 'reply') {
     if (!messages.length) return { kind: 'wait', note: note || 'No reply needed.' };
     if (messages.some((m) => m.includes('{{MEET_LINK}}'))) return handoff('The draft reply referred to a meeting link without a booking.');
-    return { kind: 'reply', messages, note };
+    return { kind: 'reply', messages, note, alert };
   }
 
   if (d.action === 'verdict') {
-    if (ctx.australia) return handoff('This is an Australia lead and the assistant tried to give a GTV/IFV verdict; Australia leads get a call with Shailen instead.');
-    if (d.verdict === 'none') return handoff('The assistant chose to give a verdict but did not say which.');
-    if (verdictInThread(ctx.messages) || ctx.state.verdict) return handoff('A verdict was already given in this chat and the customer is asking for another look.');
+    if (ctx.australia || d.verdict === 'none' || verdictInThread(ctx.messages) || ctx.state.verdict) return reviewCall();
     const hasProfile = ctx.files.some((f) => f.pdfBase64 || f.imageBase64 || (f.text && f.text.length > 200))
       || ctx.messages.filter((m) => m.direction === 'in' && !/filled (in|out) your form/i.test(m.body || '')).map((m) => m.body || '').join(' ').length > 100;
-    if (!hasProfile && !NO_CV_VERDICTS.includes(d.verdict)) return handoff('The assistant wanted to give a verdict without a CV or a written profile.');
+    if (!hasProfile && !NO_CV_VERDICTS.includes(d.verdict)) {
+      return instead(`Could you please share your updated CV here${first ? `, ${first}` : ''}? A PDF works best, or a short summary of your current role, field, years of experience and qualifications.`,
+        'No CV or written profile yet: asked for it instead of a verdict.');
+    }
     if (messages.length > 1) return handoff('The assistant wrote more than one extra line for a verdict.');
     if (messages.some((m) => m.includes('{{MEET_LINK}}'))) return handoff('The verdict line referred to a meeting link.');
-    return { kind: 'verdict', verdict: d.verdict, messages, note };
+    return { kind: 'verdict', verdict: d.verdict, messages, note, alert };
   }
 
   if (d.action === 'book') {
     const slot = matchSlot(ctx.slots, d.slot);
-    if (!slot) return handoff(`The assistant tried to book a time that is not free on the calendar (${d.slot || 'no time given'}).`);
+    if (!slot) {
+      const near = nearestSlots(ctx.slots, d.slot, 2).map((iso) => describeSlot(iso, ctx.phoneE164));
+      if (!near.length) return handoff(`The assistant tried to book ${d.slot || 'a time'} and the calendar shows no free times.`);
+      return instead(`Sorry${first ? `, ${first}` : ''}, that time is not available. The nearest free times are ${near.join(' or ')}. Which one suits you?`,
+        `The time asked for (${d.slot || 'none'}) is not free: offered the nearest free times.`);
+    }
     const email = (ctx.lead?.email || d.email || '').trim().toLowerCase();
-    if (!EMAIL_RE.test(email)) return handoff('The assistant tried to book a call without an email address for the invite.');
+    if (!EMAIL_RE.test(email)) {
+      return instead(`Sure${first ? `, ${first}` : ''}. Could you please share your email address so we can send you the call invite for ${describeSlot(slot, ctx.phoneE164)}?`,
+        'No email for the invite yet: asked for it before booking.');
+    }
     if (!messages.length) return handoff('The assistant booked a call but wrote no confirmation.');
     const upcoming = ctx.meetings.filter((m) => m.status === 'upcoming' && new Date(m.starts_at).getTime() > ctx.now);
     if (upcoming.length > 1) return handoff('This person has more than one upcoming call; a human should sort it out.');
-    return { kind: 'book', slot, email, reschedule: upcoming.length === 1, messages, note };
+    return { kind: 'book', slot, email, reschedule: upcoming.length === 1, messages, note, alert };
   }
 
   return handoff('The assistant returned an unknown action.');

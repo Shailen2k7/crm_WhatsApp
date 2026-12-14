@@ -329,6 +329,8 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
   state.slotTaken = undefined;
   await settle(null, '');
   await carryOut(run, conv, state, { lead, meetings, note: checked.note });
+  // After the reply has gone, so the customer's answer is never held up by the note.
+  if (checked.alert) await alertTeam(run, conv, state, name, checked.alert);
 }
 
 /** The customer's recent files, read so the brain can see them. */
@@ -590,6 +592,22 @@ async function carryOut(
   }
   state.plan = undefined;
   await save();
+}
+
+// ---- telling Shailen, while the assistant keeps replying (14 Dec 2026) ----------
+
+/** Something only a person can do: a note in the chat and a push to the team's phones. The chat stays with the assistant. */
+async function alertTeam(run: Run, conv: ConvRow, state: AiState, name: string, text: string): Promise<void> {
+  const { durable, ws, now, idx } = run;
+  const at = new Date(now).toISOString();
+  record(idx, state, { conversationId: conv.id, name, kind: 'alerted', note: text }, at);
+  await durable.from('relay_messages').insert({
+    workspace_id: ws, conversation_id: conv.id, direction: 'out', is_internal: true, status: 'sent',
+    sent_by: run.aiUser, template_values: { ai: true },
+    body: `For Shailen: ${text} (The assistant has replied to the customer and is still handling this chat.)`,
+  }).then(() => undefined, () => undefined);
+  await run.deps.push(run.admin, ws, { title: `Action needed · ${name}`, body: text.slice(0, 160), url: '/', tag: `ai-alert-${conv.id}` })
+    .catch(() => undefined);
 }
 
 // ---- handing a chat to a human --------------------------------------------------

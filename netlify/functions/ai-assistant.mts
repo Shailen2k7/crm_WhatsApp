@@ -28,7 +28,9 @@ export default async (): Promise<Response> => {
     let quiet = false;
     try {
       const j = JSON.parse(text);
-      quiet = res.ok && (j.skipped || (!j.answered && !j.verdicts && !j.booked && !j.handedOver && !j.followUps && !(j.errors || []).length));
+      // A run that ran out of time or failed (ok: false, error) is never quiet; "busy" (another run holds the lock)
+      // or "off" is, as before (14 Dec 2026: a silent morning showed nothing in the logs).
+      quiet = res.ok && j.ok !== false && !j.error && (j.skipped || (!j.answered && !j.verdicts && !j.booked && !j.handedOver && !j.followUps && !(j.errors || []).length));
       summary = JSON.stringify({
         ok: j.ok, ms: j.ms, skipped: j.skipped, answered: j.answered, verdicts: j.verdicts, booked: j.booked,
         handedOver: j.handedOver, waited: j.waited, followUps: j.followUps, errors: j.errors, error: j.error,

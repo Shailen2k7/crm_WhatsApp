@@ -28,6 +28,7 @@ const KIND_TONE: Record<string, [string, string]> = {
   booked: ['var(--green-bg)', 'var(--green)'],
   rescheduled: ['var(--green-bg)', 'var(--green)'],
   'handed over': ['var(--amber-bg)', 'var(--amber)'],
+  alerted: ['var(--amber-bg)', 'var(--amber)'],
   'follow-up': ['var(--teal-bg)', 'var(--teal-ink)'],
 };
 
