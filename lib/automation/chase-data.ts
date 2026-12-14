@@ -176,12 +176,12 @@ export async function loadChaseFacts(
   });
 
   const leadIds = wantedLeadIds;
-  const leadInfo = new Map<string, { full_name: string | null; visa_type: string | null; stage: string | null; is_spotlight: boolean | null }>();
-  type LeadRow = { id: string; full_name: string | null; visa_type: string | null; stage: string | null; is_spotlight: boolean | null };
+  const leadInfo = new Map<string, { full_name: string | null; visa_type: string | null; stage: string | null; is_spotlight: boolean | null; tags: string[] | null }>();
+  type LeadRow = { id: string; full_name: string | null; visa_type: string | null; stage: string | null; is_spotlight: boolean | null; tags: string[] | null };
   const [eco] = await Promise.all([
     ecosystemStatesByConv(admin, convIds, now),
     inParallel(chunk(leadIds, 100), async (ids) => {
-      const { data, error } = await admin.from('leads').select('id, full_name, visa_type, stage, is_spotlight').in('id', ids);
+      const { data, error } = await admin.from('leads').select('id, full_name, visa_type, stage, is_spotlight, tags').in('id', ids);
       if (error) throw new Error(`chase leads: ${error.message}`);
       for (const l of (data || []) as LeadRow[]) leadInfo.set(l.id, l);
     }),
@@ -215,6 +215,7 @@ export async function loadChaseFacts(
       spotlight: !!lead?.is_spotlight || mine.some((c) => !!c.spotlight),
       name: lead?.full_name ?? null,
       visaType: lead?.visa_type ?? null,
+      australia: (lead?.tags || []).includes('australia'),
       suppressed: mine.some((c) => suppressedSet.has(c.phone_e164)) || suppressedSet.has(t1.phoneE164),
       ecosystem: ecoStates.length ? {
         stopped: ecoStates.some((e) => e.stopped),

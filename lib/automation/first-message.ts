@@ -32,7 +32,12 @@ export const RECENT_WINDOW_HOURS = 72;
 export const T1_KEY = 'new_lead_first';
 /** IFV leads have their own first message and never get the GTV T1 (Shailen, 12 Nov 2026). */
 export const T1_IFV_KEY = 'new_lead_first_ifv';
-export const T1_KEYS = [T1_KEY, T1_IFV_KEY];
+/**
+ * Australia leads (AUS_ Meta campaigns, tagged 'australia' in the CRM) have their own
+ * first message and never get the GTV or IFV T1 (Shailen, 14 Dec 2026).
+ */
+export const T1_AUS_KEY = 'new_lead_first_aus';
+export const T1_KEYS = [T1_KEY, T1_IFV_KEY, T1_AUS_KEY];
 export const MAX_ATTEMPTS = 3;
 /** How long to wait after attempt N (1-based) before attempt N+1. */
 export const RETRY_BACKOFF_MS = [0, 15 * 60_000, 2 * 3_600_000];
@@ -44,6 +49,7 @@ export interface LeadRow {
   visa_type: string | null;
   created_at: string;
   is_sample: boolean | null;
+  tags?: string[] | null;
 }
 
 export interface ConvRow {
@@ -104,20 +110,31 @@ export function isIfvLead(visaType: string | null | undefined): boolean {
   return getVisaMeta(visaType)?.short === 'IFV';
 }
 
+/** Tagged 'australia' by the CRM from the campaign / ad / form name (CRM migration 135). */
+export function isAustraliaLead(tags: string[] | null | undefined): boolean {
+  return (tags || []).includes('australia');
+}
+
+/** Which first message a lead belongs to. Australia wins over IFV / GTV. */
+export function t1GroupOf(l: Pick<LeadRow, 'visa_type' | 'tags'>): 'aus' | 'ifv' | 'gtv' {
+  if (isAustraliaLead(l.tags)) return 'aus';
+  return isIfvLead(l.visa_type) ? 'ifv' : 'gtv';
+}
+
 /**
- * The leads one T1 rule may message: its own visa group, minus anyone the
- * other T1 rule has already claimed — so nobody ever gets both first messages,
+ * The leads one T1 rule may message: its own group (GTV, IFV or Australia), minus
+ * anyone another T1 rule has already claimed — so nobody ever gets both first messages,
  * even if their visa type is changed afterwards.
  */
 export function leadsForT1Rule<L extends LeadRow>(ruleKey: string, leads: L[], history: HistoryRow[]): L[] {
-  const wantIfv = ruleKey === T1_IFV_KEY;
+  const want = ruleKey === T1_AUS_KEY ? 'aus' : ruleKey === T1_IFV_KEY ? 'ifv' : 'gtv';
   // Only a T1 that went, or may have, counts; a failed one leaves them free for the right message.
   const elsewhere = history.filter((h) => h.automation_key && h.automation_key !== ruleKey
     && (h.ok || /delivery unknown/.test(h.error || '')));
   const ids = new Set(elsewhere.map((h) => h.lead_id).filter(Boolean) as string[]);
   const phones = new Set(elsewhere.map((h) => h.phone_e164));
   return leads.filter((l) => {
-    if (isIfvLead(l.visa_type) !== wantIfv || ids.has(l.id)) return false;
+    if (t1GroupOf(l) !== want || ids.has(l.id)) return false;
     const phone = toE164(l.phone);
     return !(phone && phones.has(phone));
   });

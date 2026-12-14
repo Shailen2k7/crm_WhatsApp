@@ -34,6 +34,7 @@ export interface ChatMessage {
 export interface LeadFacts {
   id: string; full_name: string | null; stage: string | null; visa_type: string | null;
   eligibility: string | null; email: string | null; source: string | null;
+  tags?: string[] | null;
 }
 
 export interface ChatFile { name: string; text?: string; pdfBase64?: string; imageBase64?: string; mime?: string }
@@ -48,6 +49,17 @@ export interface ChatContext {
   files: ChatFile[];
   slots: SlotList;
   meetings: MeetingLite[];
+  /** From an Australia ad campaign: the playbook's Australia section, never a verdict. */
+  australia?: boolean;
+}
+
+/** The Meta form text of the Australia campaign ("Our professional fee for Australian PR is …"). */
+const AUSTRALIA_FORM_RE = /australian\s+pr\b/i;
+
+/** An Australia lead: tagged by the CRM, or their ad-form message is the Australian PR form. */
+export function isAustraliaChat(lead: Pick<LeadFacts, 'tags'> | null, messages: Pick<ChatMessage, 'direction' | 'body'>[]): boolean {
+  if ((lead?.tags || []).includes('australia')) return true;
+  return messages.some((m) => m.direction === 'in' && AUSTRALIA_FORM_RE.test(m.body || ''));
 }
 
 export type DecisionAction = 'reply' | 'verdict' | 'book' | 'handoff' | 'wait';
@@ -147,7 +159,10 @@ export function buildPrompt(ctx: ChatContext): Anthropic.Beta.BetaContentBlockPa
   const facts = [
     `Now: ${stamp(new Date(ctx.now).toISOString())} IST, ${new Intl.DateTimeFormat('en-GB', { timeZone: IST, weekday: 'long' }).format(new Date(ctx.now))}.`,
     `Customer: ${lead?.full_name?.trim() || 'name not known'} (WhatsApp ${ctx.phoneE164.slice(0, 4)}…).`,
-    lead ? `In the CRM: stage "${lead.stage || 'none'}", interested in ${/ifv|innovator/i.test(lead.visa_type || '') ? 'the Innovator Founder Visa' : 'the Global Talent Visa'}, source ${lead.source || 'unknown'}.` : 'Not in the CRM yet.',
+    ctx.australia
+      ? 'Australia lead: YES. They came from Migrizo\'s Australian PR ad campaign: follow "# Australia leads" in your instructions, never a verdict.'
+      : '',
+    lead ? `In the CRM: stage "${lead.stage || 'none'}", interested in ${ctx.australia ? 'Australian PR' : /ifv|innovator/i.test(lead.visa_type || '') ? 'the Innovator Founder Visa' : 'the Global Talent Visa'}, source ${lead.source || 'unknown'}.` : 'Not in the CRM yet.',
     `Email on file: ${lead?.email || emailInChat || ''}`,
     `Verdict already given in this chat: ${already || 'none yet'}.`,
     `Booking link already sent: ${ctx.messages.some((m) => m.direction === 'out' && /crm\.migrizo\.com\/book/.test(m.body || '')) ? 'yes' : 'no'}.`,
@@ -320,6 +335,7 @@ export function checkDecision(d: Decision, ctx: ChatContext): Checked {
   }
 
   if (d.action === 'verdict') {
+    if (ctx.australia) return handoff('This is an Australia lead and the assistant tried to give a GTV/IFV verdict; Australia leads get a call with Shailen instead.');
     if (d.verdict === 'none') return handoff('The assistant chose to give a verdict but did not say which.');
     if (verdictInThread(ctx.messages) || ctx.state.verdict) return handoff('A verdict was already given in this chat and the customer is asking for another look.');
     const hasProfile = ctx.files.some((f) => f.pdfBase64 || f.imageBase64 || (f.text && f.text.length > 200))

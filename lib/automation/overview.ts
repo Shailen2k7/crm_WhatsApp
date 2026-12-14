@@ -21,7 +21,7 @@ import { findUndeliveredT1, type UndeliveredT1 } from './undelivered';
 import { chunk, inParallel } from './parallel';
 import { T1_KEY, T1_KEYS } from './first-message';
 
-export const OVERVIEW_KEYS = ['new_lead_first', 'new_lead_first_ifv', 'no_reply_t1r', 'no_reply_t2', 'no_reply_t3', 'no_reply_t4'];
+export const OVERVIEW_KEYS = ['new_lead_first', 'new_lead_first_ifv', 'new_lead_first_aus', 'no_reply_t1r', 'no_reply_t2', 'no_reply_t3', 'no_reply_t4'];
 const SEND_START_HOUR = 10;
 const SEND_END_HOUR = 19;
 

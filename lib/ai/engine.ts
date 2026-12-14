@@ -35,7 +35,7 @@ import {
   type BookResult, type MeetingLite, type SlotList,
 } from './booking';
 import {
-  checkDecision, isAiMessage, think as realThink,
+  checkDecision, isAiMessage, isAustraliaChat, think as realThink,
   type ChatContext, type ChatFile, type ChatMessage, type Checked, type LeadFacts, type Thinker,
 } from './brain';
 import { NOT_ELIGIBLE_MESSAGE, DOCTOR_ROUTE_MESSAGE, DENTIST_ROUTE_MESSAGE } from './playbook';
@@ -220,7 +220,7 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
   const [msgRes, leadRes, suppRes] = await Promise.all([
     admin.from('relay_messages').select(MSG_COLS).eq('conversation_id', conv.id).order('created_at', { ascending: false }).limit(60),
     conv.lead_id
-      ? admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source').eq('id', conv.lead_id).maybeSingle()
+      ? admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source, tags').eq('id', conv.lead_id).maybeSingle()
       : Promise.resolve({ data: null, error: null }),
     admin.from('relay_suppressions').select('id').eq('workspace_id', ws).eq('phone_e164', conv.phone_e164).limit(1),
   ]);
@@ -251,9 +251,12 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
   const humanAt = Math.max(0, ...messages.filter((m) => m.direction === 'out' && m.sent_by && !isAiMessage(m)).map((m) => ms(m.created_at)));
   if (now - humanAt < HUMAN_ACTIVE_MS) return;
 
-  // A brand new lead's ad-form message belongs to the first-message automation.
+  // A brand new lead's ad-form message belongs to the first-message automation —
+  // except an Australia lead's: the assistant answers that itself, with the
+  // Australia script (the Australia T1 template is only for people who never wrote).
+  const australia = isAustraliaChat(lead, messages);
   const outAfter = messages.some((m) => m.direction === 'out' && ms(m.created_at) >= ms(newest.created_at));
-  if (/filled (in|out) your form/i.test(newest.body || '') && !outAfter && now - ms(newest.created_at) < NEW_LEAD_WAIT_MS) return;
+  if (!australia && /filled (in|out) your form/i.test(newest.body || '') && !outAfter && now - ms(newest.created_at) < NEW_LEAD_WAIT_MS) return;
 
   // Count the tries. Three failed attempts and a human gets it.
   const attempts = state.claim?.inboundId === newest.id ? state.claim.attempts + 1 : 1;
@@ -266,7 +269,7 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
     deps.freeSlots(admin, run.config.bookingSlug, conv.phone_e164, now),
     meetingsFor(admin, ws, { leadId: conv.lead_id, phoneE164: conv.phone_e164, email: lead?.email ?? null }),
   ]);
-  const chat: ChatContext = { now, phoneE164: conv.phone_e164, lead, state, messages, files, slots, meetings };
+  const chat: ChatContext = { now, phoneE164: conv.phone_e164, lead, state, messages, files, slots, meetings, australia };
 
   const timeoutMs = Math.min(THINK_TIMEOUT_MS, AI_BUDGET.hardStopMs - 4_000 - run.ctx.elapsedMs());
   if (timeoutMs < 6_000) return;                       // not enough of this run left; the next one takes it
@@ -403,7 +406,7 @@ async function carryOut(
 
   let lead = known?.lead ?? null;
   if (!known && conv.lead_id) {
-    const { data } = await admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source').eq('id', conv.lead_id).maybeSingle();
+    const { data } = await admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source, tags').eq('id', conv.lead_id).maybeSingle();
     lead = (data as LeadFacts | null) ?? null;
   }
   const name = nameOf(lead, conv.phone_e164);
@@ -694,9 +697,9 @@ async function enrolEligible(run: Run): Promise<void> {
   const leadIds = [...new Set(convs.map((c) => c.lead_id as string))];
   if (!leadIds.length) return;
 
-  type Lead = { id: string; full_name: string | null; eligibility: string | null; stage: string | null; retired_at: string | null };
+  type Lead = { id: string; full_name: string | null; eligibility: string | null; stage: string | null; retired_at: string | null; tags: string[] | null };
   const [leads, meetings, supp] = await Promise.all([
-    inChunks<Lead>(leadIds, 150, (c) => admin.from('leads').select('id, full_name, eligibility, stage, retired_at')
+    inChunks<Lead>(leadIds, 150, (c) => admin.from('leads').select('id, full_name, eligibility, stage, retired_at, tags')
       .in('id', c).in('eligibility', ['eligible', 'highly_eligible'])),
     inChunks<{ lead_id: string }>(leadIds, 150, (c) => admin.from('meetings').select('lead_id')
       .eq('workspace_id', ws).in('lead_id', c).in('status', ['upcoming', 'completed'])),
@@ -704,7 +707,9 @@ async function enrolEligible(run: Run): Promise<void> {
   ]);
   const met = new Set(meetings.map((m) => m.lead_id));
   const stopped = new Set(((supp.data || []) as { phone_e164: string }[]).map((r) => r.phone_e164));
-  const leadById = new Map(leads.filter((l) => !met.has(l.id) && !l.retired_at && !CLOSED_STAGES.has((l.stage || '').toLowerCase())).map((l) => [l.id, l]));
+  // Australia leads are never put on the GTV call-booking chase (Shailen, 14 Dec 2026).
+  const leadById = new Map(leads.filter((l) => !met.has(l.id) && !l.retired_at && !CLOSED_STAGES.has((l.stage || '').toLowerCase())
+    && !(l.tags || []).includes('australia')).map((l) => [l.id, l]));
 
   // One chat per person (the newest), highly eligible first, then the most recently active.
   const byLead = new Map<string, Conv>();
@@ -798,7 +803,7 @@ async function sendFollowUps(run: Run): Promise<void> {
 
     const [state, leadRes, suppRes, meetings] = await Promise.all([
       loadState(admin, ws, id),
-      conv.lead_id ? admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source, retired_at, industry').eq('id', conv.lead_id).maybeSingle() : Promise.resolve({ data: null }),
+      conv.lead_id ? admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source, retired_at, industry, tags').eq('id', conv.lead_id).maybeSingle() : Promise.resolve({ data: null }),
       admin.from('relay_suppressions').select('id').eq('workspace_id', ws).eq('phone_e164', conv.phone_e164).limit(1),
       meetingsFor(admin, ws, { leadId: conv.lead_id, phoneE164: conv.phone_e164, email: null }),
     ]);
@@ -807,6 +812,7 @@ async function sendFollowUps(run: Run): Promise<void> {
     if (state.status === 'off') { await end('A teammate switched the assistant off in this chat.'); continue; }
     if (state.status !== 'active' || state.plan) continue;                         // a human has it, or a reply is mid-flight
     if ((suppRes.data || []).length) { await end('They said STOP.'); continue; }
+    if ((lead?.tags || []).includes('australia')) { await end('An Australia lead: the GTV call-booking follow-ups are not for them.'); continue; }
     if (lead && (CLOSED_STAGES.has((lead.stage || '').toLowerCase()) || lead.retired_at)) { await end(`Their stage is now ${lead.stage || 'closed'}.`); continue; }
     if (lead && lead.eligibility && !['eligible', 'highly_eligible'].includes(lead.eligibility)) { await end(`Their eligibility is now ${lead.eligibility}.`); continue; }
     const no = said.find((m) => m.conversation_id === id && NO_CHASE_RE.test(m.body || ''));

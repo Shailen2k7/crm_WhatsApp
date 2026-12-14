@@ -61,10 +61,10 @@ export async function loadNurtureFacts(
   // forever and this run stays the same size. (Until 24 Oct 2026 it read every
   // conversation ever, capped at 5,000 — a ceiling that would one day have
   // silently hidden someone's latest message.)
-  type LeadRow = { id: string; full_name: string | null; phone: string | null; visa_type: string | null; stage: string | null; is_spotlight: boolean | null };
+  type LeadRow = { id: string; full_name: string | null; phone: string | null; visa_type: string | null; stage: string | null; is_spotlight: boolean | null; tags: string[] | null };
   type ConvRow = { id: string; phone_e164: string; lead_id: string | null; last_message_at: string | null; spotlight: boolean | null };
   const convCols = 'id, phone_e164, lead_id, last_message_at, spotlight';
-  const leadCols = 'id, full_name, phone, visa_type, stage, is_spotlight';
+  const leadCols = 'id, full_name, phone, visa_type, stage, is_spotlight, tags';
   const [leadsRes, starredRes, suppRes] = await Promise.all([
     admin.from('leads').select(leadCols)
       .eq('workspace_id', ws).eq('is_sample', false)
@@ -91,6 +91,8 @@ export async function loadNurtureFacts(
       admin.from('leads').select(leadCols).eq('workspace_id', ws).eq('is_sample', false).in('id', ids)));
     for (const { data } of parts) leads.push(...((data || []) as LeadRow[]));
   }
+  // Australia campaign leads never get the GTV Hot & Spotlight series (Shailen, 14 Dec 2026).
+  for (let i = leads.length - 1; i >= 0; i--) if ((leads[i].tags || []).includes('australia')) leads.splice(i, 1);
 
   // ---- only the audience's own conversations: by lead link and by number ----
   const leadIds = leads.map((l) => l.id);

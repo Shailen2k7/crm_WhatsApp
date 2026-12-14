@@ -12,7 +12,7 @@ import {
 } from '@/lib/automation/run-context';
 import { acquireTickLock, releaseTickLock, NURTURE_LOCK_KEY, CHASE_LOCK_KEY, COLD_LOCK_KEY, COMMUNITY_LOCK_KEY, MEETINGS_LOCK_KEY } from '@/lib/automation/lock';
 import {
-  planFirstMessages, RECENT_WINDOW_HOURS, MAX_ATTEMPTS, T1_KEY, T1_KEYS, isIfvLead, leadsForT1Rule,
+  planFirstMessages, RECENT_WINDOW_HOURS, MAX_ATTEMPTS, T1_KEY, T1_AUS_KEY, T1_KEYS, isIfvLead, isAustraliaLead, leadsForT1Rule,
   type HistoryRow, type Job, type LeadRow,
 } from '@/lib/automation/first-message';
 import {
@@ -193,7 +193,7 @@ export async function POST(req: NextRequest) {
     const readsPromise = Promise.all([
       scope(admin.from('relay_automations').select('*').in('key', T1_KEYS).eq('enabled', true)),
       scope(admin.from('leads')
-        .select('id, workspace_id, full_name, phone, visa_type, created_at, is_sample')
+        .select('id, workspace_id, full_name, phone, visa_type, created_at, is_sample, tags')
         .gte('created_at', sinceIso).order('created_at', { ascending: false }).limit(1000)),
       scope(admin.from('relay_suppressions').select('workspace_id, phone_e164')),
     ]);
@@ -245,6 +245,8 @@ export async function POST(req: NextRequest) {
       if (rule.key === T1_KEY) {
         const ifvHeld = wsLeads.filter((l) => isIfvLead(l.visa_type)).length;
         if (ifvHeld) out.ifvLeadsLeftToIfvRule = ifvHeld;
+        const ausHeld = wsLeads.filter((l) => isAustraliaLead(l.tags)).length;
+        if (ausHeld) out.australiaLeadsLeftToAusRule = ausHeld;
       }
 
       // Leads only. People who WhatsApp us from a number with no lead are left
@@ -318,6 +320,28 @@ export async function POST(req: NextRequest) {
           if (!convByPhone.has(lc.phone_e164)) { convByPhone.set(lc.phone_e164, lc); convs.push(lc); }
         }
         if (optedOut.size) jobs = jobs.filter((j) => !optedOut.has(j));
+      }
+      // AUSTRALIA: someone who has written to us is answered by the assistant (it
+      // knows the Australia script and replies within a minute, free text inside
+      // the 24h window). The Australia T1 template is only for people who filled
+      // the instant form and never wrote — so nobody gets both.
+      if (rule.key === T1_AUS_KEY) {
+        const wrote: Job[] = [];
+        jobs = jobs.filter((j) => {
+          const c = convByPhone.get(j.phoneE164);
+          if (!j.prior && c?.last_inbound_at) { wrote.push(j); return false; }
+          return true;
+        });
+        for (const j of wrote) {
+          skipped.push(`${j.name || j.phoneE164}: wrote to us — the assistant answers Australia chats`);
+          if (!dryRun) {
+            await admin.from('relay_automation_sent').insert({
+              workspace_id: ws, automation_key: rule.key, lead_id: j.leadId, phone_e164: j.phoneE164,
+              method: 'skipped', ok: false, error: 'stopped — they wrote to us; the assistant answers Australia chats', attempts: MAX_ATTEMPTS,
+            });
+          }
+        }
+        if (!jobs.length) { out.note = 'No new leads waiting.'; continue; }
       }
       const contacted = new Set<string>();
       for (const ids of chunk(convs.map((c) => c.id), 100)) {

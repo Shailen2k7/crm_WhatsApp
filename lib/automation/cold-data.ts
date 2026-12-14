@@ -145,7 +145,8 @@ export async function loadColdFacts(
       }
     });
   }
-  const leads = [...leadById.values()].filter((l) => toE164(l.phone));
+  // Australia campaign leads never get the GTV cold series (Shailen, 14 Dec 2026).
+  const leads = [...leadById.values()].filter((l) => toE164(l.phone) && !(l.tags || []).includes('australia'));
 
   // ---- who gets full facts on THIS run? ---------------------------------------
   const { active, over } = coldSeriesCandidates({ now, history });

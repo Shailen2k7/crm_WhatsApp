@@ -97,6 +97,7 @@ export const SETTLE = {
   spotlight: 'stopped — starred Spotlight: the Hot & Spotlight nurture looks after them now',
   optedOut: 'stopped — opted out (STOP)',
   ifv: 'stopped — IFV lead: the GTV T1 is never sent to IFV leads',
+  australia: 'stopped — Australia lead: the GTV chase is never sent to Australia leads',
   t1Failed: (code: string) => `stopped — T1 was never delivered (Meta error ${code}), nothing to follow up`,
   ecosystem: 'stopped — refused by Meta 3 times, after a 4-day and a 10-day pause',
 } as const;
@@ -134,6 +135,8 @@ export interface PersonFacts {
   spotlight?: boolean;
   name: string | null;
   visaType: string | null;
+  /** Australia campaign lead: the GTV chase is never sent to them (Shailen, 14 Dec 2026). */
+  australia?: boolean;
   suppressed: boolean;
   ecosystem: { stopped: boolean; pausedUntil: string | null } | null;
 }
@@ -300,6 +303,7 @@ export function planChase(input: ChasePlanInput): ChasePlan {
       if (f.spotlight) { settle(key, SETTLE.spotlight); continue; }
       if (f.suppressed) { settle(key, SETTLE.optedOut); continue; }
       if (isIfvLead(f.visaType)) { settle(key, SETTLE.ifv); continue; }
+      if (f.australia) { settle(key, SETTLE.australia); continue; }
       if (lastAttemptFail.code !== '131049') {
         // Undeliverable number, experiment group, etc. — trying again cannot
         // help; the chat shows the red failure for the team to act on.
@@ -352,7 +356,7 @@ export function planChase(input: ChasePlanInput): ChasePlan {
         // Only people the stop checks would still let through are "waiting".
         const stopped = (f.lastInboundMs !== null && f.lastInboundMs > t1.sentAtMs)
           || (f.lastTeamOutMs !== null && f.lastTeamOutMs > Math.max(t1.sentAtMs, activatedAtMs))
-          || (!!f.stage && HUMAN_STAGES.has(f.stage)) || !!f.spotlight || f.suppressed || !!f.ecosystem?.stopped;
+          || (!!f.stage && HUMAN_STAGES.has(f.stage)) || !!f.spotlight || f.suppressed || !!f.ecosystem?.stopped || !!f.australia;
         if (!stopped) upcoming.push({ key, phoneE164: t1.phoneE164, leadId: t1.leadId, name: f.name, dueMs, wait: 'off' });
         chainOk = false; break;
       }
@@ -379,6 +383,10 @@ export function planChase(input: ChasePlanInput): ChasePlan {
       }
       if (f.suppressed) {
         settles.push({ key, phoneE164: t1.phoneE164, leadId: t1.leadId, reason: SETTLE.optedOut });
+        chainOk = false; break;
+      }
+      if (f.australia) {
+        settles.push({ key, phoneE164: t1.phoneE164, leadId: t1.leadId, reason: SETTLE.australia });
         chainOk = false; break;
       }
       if (f.ecosystem?.stopped) {
