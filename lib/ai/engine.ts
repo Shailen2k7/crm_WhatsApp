@@ -248,7 +248,11 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
   if (lead && CLIENT_STAGES.has((lead.stage || '').toLowerCase())) return settle('left', 'An existing client: left to the team.');
 
   // A teammate is in this chat right now: keep out, look again next minute.
-  const humanAt = Math.max(0, ...messages.filter((m) => m.direction === 'out' && m.sent_by && !isAiMessage(m)).map((m) => ms(m.created_at)));
+  // Only a message a teammate TYPED counts. A WhatsApp template they sent (cbr1, t3,
+  // a broadcast…) is a nudge, not a conversation, so it does not pause the
+  // assistant (Shailen, 14 Dec 2026: customers answering a follow-up template were
+  // left waiting).
+  const humanAt = Math.max(0, ...messages.filter((m) => m.direction === 'out' && m.sent_by && !isAiMessage(m) && !m.template_name).map((m) => ms(m.created_at)));
   if (now - humanAt < HUMAN_ACTIVE_MS) return;
 
   // A brand new lead's ad-form message belongs to the first-message automation —
@@ -417,10 +421,11 @@ async function carryOut(
 
   // Before the first message goes: has the chat moved on since this was decided?
   if (untouched) {
-    const { data: since } = await admin.from('relay_messages').select('id, direction, sent_by, template_values, is_internal')
+    const { data: since } = await admin.from('relay_messages').select('id, direction, sent_by, template_values, template_name, is_internal')
       .eq('conversation_id', conv.id).gt('created_at', plan.madeAt).limit(20);
-    const rows = (since || []) as { id: string; direction: string; sent_by: string | null; template_values: { ai?: boolean } | null; is_internal: boolean | null }[];
-    const humanSpoke = rows.some((m) => m.direction === 'out' && !m.is_internal && m.sent_by && m.template_values?.ai !== true);
+    const rows = (since || []) as { id: string; direction: string; sent_by: string | null; template_values: { ai?: boolean } | null; template_name: string | null; is_internal: boolean | null }[];
+    // A template a teammate sent meanwhile is not a typed reply: the draft still goes.
+    const humanSpoke = rows.some((m) => m.direction === 'out' && !m.is_internal && m.sent_by && m.template_values?.ai !== true && !m.template_name);
     const customerSpoke = rows.some((m) => m.direction === 'in');
     if (humanSpoke || (customerSpoke && plan.kind === 'reply')) {
       state.plan = undefined;
