@@ -12,6 +12,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { sendTemplate, type CallLimits } from '@/lib/interakt';
 import { CALL_TIMEOUT_MS, type RunContext } from '@/lib/automation/run-context';
+import { RELAY_BUCKET } from '@/lib/files';
+import { templateHeaderDoc } from '@/lib/template-header';
 
 export function firstNameOf(fullName: string | null | undefined): string {
   const n = (fullName || '').trim().split(/\s+/)[0];
@@ -67,18 +69,31 @@ export async function sendTemplateToLead(
       ? tplRow.body.replace(/\{\{\s*(\d+)\s*\}\}/g, (_m: string, n: string) => vals[Number(n) - 1] || '')
       : `Template “${templateName}”`;
 
+  // A template approved with a PDF header (gtv_e1) cannot go without its file:
+  // send a short-lived link to the one in Files → template headers.
+  const headerDoc = await templateHeaderDoc(admin, RELAY_BUCKET, templateName);
+  let header: { headerValues?: string[]; fileName?: string } = {};
+  if (headerDoc) {
+    const { data: signed } = await admin.storage.from(RELAY_BUCKET).createSignedUrl(headerDoc.path, 3600);
+    if (signed?.signedUrl) header = { headerValues: [signed.signedUrl], fileName: headerDoc.name };
+  }
+
   const { data: msg } = await admin
     .from('relay_messages')
     .insert({
       workspace_id: ws, conversation_id: conversationId, direction: 'out',
       body: renderBody(values), template_name: templateName, template_language: language,
       template_values: { bodyValues: values }, status: 'queued', sent_by: null,
+      ...(header.headerValues && headerDoc ? {
+        media_path: headerDoc.path, media_name: headerDoc.name, media_mime: headerDoc.mime,
+        media_size: headerDoc.size, media_type: 'document',
+      } : {}),
     })
     .select('id')
     .single();
   if (!msg) return { ok: false, messageId: null, error: 'Could not save the message row.', timedOut: false };
 
-  let result = await sendTemplate({ phoneE164, templateName, languageCode: language, bodyValues: values, callbackData: msg.id, limits });
+  let result = await sendTemplate({ phoneE164, templateName, ...header, languageCode: language, bodyValues: values, callbackData: msg.id, limits });
 
   // Wrong number of values? Interakt names the right one — learn it, retry once.
   if (!result.ok) {
@@ -94,7 +109,7 @@ export async function sendTemplateToLead(
       await admin.from('relay_messages')
         .update({ body: renderBody(values), template_values: { bodyValues: values } })
         .eq('id', msg.id);
-      result = await sendTemplate({ phoneE164, templateName, languageCode: language, bodyValues: values, callbackData: msg.id, limits });
+      result = await sendTemplate({ phoneE164, templateName, ...header, languageCode: language, bodyValues: values, callbackData: msg.id, limits });
     }
   }
 

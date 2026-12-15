@@ -12,7 +12,7 @@ import {
 } from '@/lib/automation/run-context';
 import { acquireTickLock, releaseTickLock, NURTURE_LOCK_KEY, CHASE_LOCK_KEY, COLD_LOCK_KEY, COMMUNITY_LOCK_KEY, MEETINGS_LOCK_KEY } from '@/lib/automation/lock';
 import {
-  planFirstMessages, RECENT_WINDOW_HOURS, MAX_ATTEMPTS, T1_KEY, T1_AUS_KEY, T1_KEYS, isIfvLead, isAustraliaLead, leadsForT1Rule,
+  planFirstMessages, RECENT_WINDOW_HOURS, MAX_ATTEMPTS, T1_KEY, T1_AUS_KEY, T1_KEYS, T1_LINKEDIN_KEY, LINKEDIN_SECOND_TEMPLATE, MANUAL_LEAD_HOLD_MS, isIfvLead, isAustraliaLead, leadsForT1Rule,
   type HistoryRow, type Job, type LeadRow,
 } from '@/lib/automation/first-message';
 import {
@@ -193,7 +193,7 @@ export async function POST(req: NextRequest) {
     const readsPromise = Promise.all([
       scope(admin.from('relay_automations').select('*').in('key', T1_KEYS).eq('enabled', true)),
       scope(admin.from('leads')
-        .select('id, workspace_id, full_name, phone, visa_type, created_at, is_sample, tags')
+        .select('id, workspace_id, full_name, phone, visa_type, created_at, is_sample, tags, created_by')
         .gte('created_at', sinceIso).order('created_at', { ascending: false }).limit(1000)),
       scope(admin.from('relay_suppressions').select('workspace_id, phone_e164')),
     ]);
@@ -255,7 +255,10 @@ export async function POST(req: NextRequest) {
       const plan = planFirstMessages({
         now,
         rule: { activated_at: rule.activated_at, delay_seconds: rule.delay_seconds },
-        leads: leadsForT1Rule(rule.key, wsLeads, wsHistory),
+        // A lead added by hand waits a few minutes for the GTV T1: Prateek may tag it "LinkedIn lead" just after.
+        leads: leadsForT1Rule(rule.key, rule.key === T1_KEY
+          ? wsLeads.filter((l) => !(l.created_by && now - new Date(l.created_at).getTime() < MANUAL_LEAD_HOLD_MS))
+          : wsLeads, wsHistory),
         convs: [],
         history: wsHistory.filter((h) => h.automation_key === rule.key),
         suppressedPhones: new Set(suppressed.filter((s) => s.workspace_id === ws).map((s) => s.phone_e164)),
@@ -514,6 +517,26 @@ async function sendFirstMessage(
     // Written on the durable client, so a hard stop that fired mid-send cannot
     // stop the outcome being recorded.
     await durable.from('relay_automation_sent').update({ ok, error: errText }).eq('id', claimId);
+
+    // LINKEDIN LEADS: gtv_e1 (eligible + the GTV PDF) is followed by gtv_e2 (book a call),
+    // and the lead is marked highly eligible and starred like a strong CV verdict. The
+    // assistant then puts them on its call-booking chase (cbr1 two days later).
+    if (ok && rule.key === T1_LINKEDIN_KEY) {
+      try {
+        if (job.leadId) {
+          await durable.from('leads').update({ eligibility: 'highly_eligible', eligibility_at: new Date().toISOString(), eligibility_source: 'rule' })
+            .eq('id', job.leadId).is('eligibility', null);
+        }
+        if (job.leadId) await durable.from('relay_conversations').update({ lead_id: job.leadId }).eq('id', conversationId).is('lead_id', null);
+        await durable.from('relay_conversations').update({ spotlight: true }).eq('id', conversationId);
+        await sendTemplateToLead(admin, {
+          workspaceId: ws, conversationId, phoneE164: job.phoneE164,
+          templateName: LINKEDIN_SECOND_TEMPLATE, language: 'en', lead: person,
+        }, ctx);
+      } catch (e) {
+        console.error('[t1 linkedin] follow-on step failed', e);
+      }
+    }
     return ok ? 'sent' : errText || 'send failed';
   } finally {
     if (!spent) ctx.giveBackSend();

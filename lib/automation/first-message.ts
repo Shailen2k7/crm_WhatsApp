@@ -37,7 +37,19 @@ export const T1_IFV_KEY = 'new_lead_first_ifv';
  * first message and never get the GTV or IFV T1 (Shailen, 14 Dec 2026).
  */
 export const T1_AUS_KEY = 'new_lead_first_aus';
-export const T1_KEYS = [T1_KEY, T1_IFV_KEY, T1_AUS_KEY];
+/**
+ * LinkedIn leads (Shailen, 15 Dec 2026): Prateek finds them on LinkedIn and adds them
+ * by hand in the CRM, tagged "LinkedIn lead". Their profile is already known, so no
+ * CV request (no T1): they get the GTV-eligible messages (gtv_e1 with the GTV PDF,
+ * then gtv_e2 with the booking link), are marked highly eligible, and go on the
+ * assistant's call-booking chase like anyone it rated highly eligible from a CV.
+ */
+export const T1_LINKEDIN_KEY = 'new_lead_first_linkedin';
+/** The second message, straight after gtv_e1: the call booking link. */
+export const LINKEDIN_SECOND_TEMPLATE = 'gtv_e2';
+export const T1_KEYS = [T1_KEY, T1_IFV_KEY, T1_AUS_KEY, T1_LINKEDIN_KEY];
+/** A lead the team adds by hand waits this long for the GTV T1, so a LinkedIn tag added just after counts. */
+export const MANUAL_LEAD_HOLD_MS = 10 * 60_000;
 export const MAX_ATTEMPTS = 3;
 /** How long to wait after attempt N (1-based) before attempt N+1. */
 export const RETRY_BACKOFF_MS = [0, 15 * 60_000, 2 * 3_600_000];
@@ -50,6 +62,8 @@ export interface LeadRow {
   created_at: string;
   is_sample: boolean | null;
   tags?: string[] | null;
+  /** Set when a person on the team added the lead by hand (null for ads and forms). */
+  created_by?: string | null;
 }
 
 export interface ConvRow {
@@ -115,10 +129,16 @@ export function isAustraliaLead(tags: string[] | null | undefined): boolean {
   return (tags || []).includes('australia');
 }
 
-/** Which first message a lead belongs to. Australia wins over IFV / GTV. */
-export function t1GroupOf(l: Pick<LeadRow, 'visa_type' | 'tags'>): 'aus' | 'ifv' | 'gtv' {
+/** Added by hand and tagged LinkedIn ("LinkedIn lead", "linkedin-lead", "Linkedin"…). */
+export function isLinkedInLead(l: Pick<LeadRow, 'tags' | 'created_by'>): boolean {
+  return !!l.created_by && (l.tags || []).some((t) => /linked\s*-?\s*in/i.test(t || ''));
+}
+
+/** Which first message a lead belongs to. Australia wins over IFV, IFV over LinkedIn, LinkedIn over GTV. */
+export function t1GroupOf(l: Pick<LeadRow, 'visa_type' | 'tags' | 'created_by'>): 'aus' | 'ifv' | 'linkedin' | 'gtv' {
   if (isAustraliaLead(l.tags)) return 'aus';
-  return isIfvLead(l.visa_type) ? 'ifv' : 'gtv';
+  if (isIfvLead(l.visa_type)) return 'ifv';
+  return isLinkedInLead(l) ? 'linkedin' : 'gtv';
 }
 
 /**
@@ -127,7 +147,7 @@ export function t1GroupOf(l: Pick<LeadRow, 'visa_type' | 'tags'>): 'aus' | 'ifv'
  * even if their visa type is changed afterwards.
  */
 export function leadsForT1Rule<L extends LeadRow>(ruleKey: string, leads: L[], history: HistoryRow[]): L[] {
-  const want = ruleKey === T1_AUS_KEY ? 'aus' : ruleKey === T1_IFV_KEY ? 'ifv' : 'gtv';
+  const want = ruleKey === T1_AUS_KEY ? 'aus' : ruleKey === T1_IFV_KEY ? 'ifv' : ruleKey === T1_LINKEDIN_KEY ? 'linkedin' : 'gtv';
   // Only a T1 that went, or may have, counts; a failed one leaves them free for the right message.
   const elsewhere = history.filter((h) => h.automation_key && h.automation_key !== ruleKey
     && (h.ok || /delivery unknown/.test(h.error || '')));

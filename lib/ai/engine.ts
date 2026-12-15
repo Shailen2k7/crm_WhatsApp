@@ -203,6 +203,7 @@ export async function runAssistant(opts: {
     // 3. Housekeeping, when there is time left.
     if (ctx.hasTime()) await releaseHolds(run).catch((e) => { report.errors.push(`holds: ${e instanceof Error ? e.message : 'failed'}`); });
     if (ctx.hasTime() && config.followUps) await enrolEligible(run).catch((e) => { report.errors.push(`enrol: ${e instanceof Error ? e.message : 'failed'}`); });
+    if (ctx.hasTime() && config.followUps) await enrolLinkedIn(run).catch((e) => { report.errors.push(`linkedin: ${e instanceof Error ? e.message : 'failed'}`); });
     if (ctx.hasTime() && config.followUps) await chaseAfterAiCalls(run).catch((e) => { report.errors.push(`ai calls: ${e instanceof Error ? e.message : 'failed'}`); });
     if (ctx.hasTime() && config.followUps) await sendFollowUps(run).catch((e) => { report.errors.push(`follow-ups: ${e instanceof Error ? e.message : 'failed'}`); });
   } finally {
@@ -885,6 +886,39 @@ async function chaseAfterAiCalls(run: Run): Promise<void> {
       note: `After the AI call (${why}): ${template ? `${template} sent on WhatsApp` : hadOneThisWeek ? 'no new message (they had one this week)' : busyInbox ? 'no new message (they got another message today)' : 'no template ready'}; the call-booking chase continues and the assistant books from their reply.` }, at);
     await saveState(durable, ws, conv.id, state);
   }
+}
+
+// ---- LinkedIn leads (Shailen, 15 Dec 2026) ----------------------------------------
+// Prateek adds them by hand, tagged "LinkedIn lead". The first-message rule
+// new_lead_first_linkedin sends gtv_e1 + gtv_e2 instead of the CV request; here they
+// join the call-booking chase like anyone rated highly eligible, the clock starting
+// from that message (so cbr1 goes two days later if they have not booked).
+const LINKEDIN_RULE = 'new_lead_first_linkedin';
+
+async function enrolLinkedIn(run: Run): Promise<void> {
+  const { admin, ws, now, idx } = run;
+  const { data, error } = await admin.from('relay_automation_sent').select('lead_id, phone_e164, sent_at')
+    .eq('workspace_id', ws).eq('automation_key', LINKEDIN_RULE).eq('ok', true)
+    .gte('sent_at', new Date(now - 7 * 86_400_000).toISOString()).limit(200);
+  if (error) throw new Error(error.message);
+  const rows = (data || []) as { lead_id: string | null; phone_e164: string; sent_at: string }[];
+  if (!rows.length) return;
+  const { data: convs } = await admin.from('relay_conversations').select('id, phone_e164')
+    .eq('workspace_id', ws).in('phone_e164', rows.map((r) => r.phone_e164));
+  const convByPhone = new Map(((convs || []) as { id: string; phone_e164: string }[]).map((c) => [c.phone_e164, c.id]));
+  const chased = (idx.chased ??= {});
+  const todo = rows.filter((r) => { const id = convByPhone.get(r.phone_e164); return id && !idx.followUps[id] && !chased[id]; });
+  if (!todo.length) return;
+  const ids = todo.map((r) => r.lead_id).filter(Boolean) as string[];
+  const { data: leads } = ids.length ? await admin.from('leads').select('id, full_name').in('id', ids) : { data: [] };
+  const nameById = new Map(((leads || []) as { id: string; full_name: string | null }[]).map((l) => [l.id, l.full_name]));
+  for (const r of todo) {
+    const id = convByPhone.get(r.phone_e164) as string;
+    const name = (r.lead_id && nameById.get(r.lead_id)) || 'Customer';
+    idx.followUps[id] = { since: r.sent_at, step: 0, name, phone: r.phone_e164, leadId: r.lead_id, lastAt: r.sent_at };
+    idx.activity.push({ at: new Date(now).toISOString(), conversationId: id, name, kind: 'enrolled', note: 'LinkedIn lead: sent the GTV-eligible messages, now on the call-booking chase.' });
+  }
+  idx.activity = idx.activity.slice(-300);
 }
 
 async function sendFollowUps(run: Run): Promise<void> {
