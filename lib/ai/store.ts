@@ -84,6 +84,8 @@ export interface AiIndex {
   enrolledOn?: string;
   /** Call-booking follow-ups sent on one IST day, for the daily cap. */
   followSent?: { day: string; n: number };
+  /** AI phone calls already followed up on WhatsApp: ai_calls id → when. */
+  aiCallsDone?: Record<string, string>;
 }
 const emptyIndex = (): AiIndex => ({ holds: {}, followUps: {}, activity: [] });
 const ACTIVITY_KEEP = 300;

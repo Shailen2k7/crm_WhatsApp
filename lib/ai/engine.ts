@@ -203,6 +203,7 @@ export async function runAssistant(opts: {
     // 3. Housekeeping, when there is time left.
     if (ctx.hasTime()) await releaseHolds(run).catch((e) => { report.errors.push(`holds: ${e instanceof Error ? e.message : 'failed'}`); });
     if (ctx.hasTime() && config.followUps) await enrolEligible(run).catch((e) => { report.errors.push(`enrol: ${e instanceof Error ? e.message : 'failed'}`); });
+    if (ctx.hasTime() && config.followUps) await chaseAfterAiCalls(run).catch((e) => { report.errors.push(`ai calls: ${e instanceof Error ? e.message : 'failed'}`); });
     if (ctx.hasTime() && config.followUps) await sendFollowUps(run).catch((e) => { report.errors.push(`follow-ups: ${e instanceof Error ? e.message : 'failed'}`); });
   } finally {
     await saveIndex(durable, ws, idx).catch((e) => { report.errors.push(`index: ${e instanceof Error ? e.message : 'failed'}`); });
@@ -766,6 +767,123 @@ async function enrolEligible(run: Run): Promise<void> {
   if (added) {
     idx.activity.push({ at, conversationId: '', name: 'Call-booking chase', kind: 'enrolled', note: `${added} eligible people who have not booked a call were added to the follow-ups.` });
     idx.activity = idx.activity.slice(-300);
+  }
+}
+
+// ---- after an AI phone call (Shailen, 15 Dec 2026) ---------------------------------
+// Riya (the CRM's AI caller) reaches someone but they cannot talk properly: a bad
+// line, they never spoke, they asked for WhatsApp or a call back with no time, or
+// they talked but did not book. The assistant then messages them on WhatsApp the
+// same day and books the call from there: ONE message (aic1, his "I tried calling
+// you" template, once approved; until then cbr1), then the normal call-booking
+// chase, whose next step is two days later at the earliest.
+// Never for a booked call, a "no", a wrong number, STOP, or a call back already
+// scheduled by phone.
+// Not too many messages (Shailen, 15 Dec): nothing extra if they had aic1 or cbr1 in
+// the last 7 days, or any automated message in the last 20 hours (the offer, the
+// chase…), or another automation is holding them; it counts towards the chase's
+// daily cap; and the chase's clock restarts, so it never sends the same day.
+const AI_CALL_FIRST_TEMPLATES = ['aic1', 'cbr1'];
+const AI_CALL_LOOKBACK_MS = 24 * 3_600_000;
+
+async function chaseAfterAiCalls(run: Run): Promise<void> {
+  const { admin, durable, ws, now, idx, ctx, report } = run;
+  const hourIst = istHour(now);
+  if (hourIst < 10 || hourIst >= 20) return;
+  const done = (idx.aiCallsDone ??= {});
+  for (const [k, at] of Object.entries(done)) if (now - ms(at) > 3 * 86_400_000) delete done[k];
+
+  type CallRow = { id: string; lead_id: string | null; phone_e164: string; name: string | null; outcome: string | null; callback_note: string | null; summary: string | null; processed_at: string | null };
+  const { data, error } = await admin.from('ai_calls')
+    .select('id, lead_id, phone_e164, name, outcome, callback_note, summary, processed_at')
+    .eq('workspace_id', ws).eq('is_test', false)
+    .in('outcome', ['other', 'no_conversation', 'callback_requested'])
+    .gte('processed_at', new Date(now - AI_CALL_LOOKBACK_MS).toISOString())
+    .order('processed_at', { ascending: true }).limit(50);
+  if (error) {
+    if (/ai_calls/.test(error.message)) return;   // the CRM's AI calling is not set up
+    throw new Error(error.message);
+  }
+  const calls = ((data || []) as CallRow[]).filter((c) => !done[c.id] && c.lead_id);
+  if (!calls.length) return;
+
+  const today = istDay(now);
+  if (idx.followSent?.day !== today) idx.followSent = { day: today, n: 0 };
+  const [tplRes, queuedRes] = await Promise.all([
+    admin.from('relay_templates').select('name').eq('workspace_id', ws).in('name', AI_CALL_FIRST_TEMPLATES),
+    admin.from('ai_calls').select('lead_id').eq('workspace_id', ws).eq('status', 'queued')
+      .in('lead_id', calls.map((c) => c.lead_id as string)),
+  ]);
+  const ready = new Set(((tplRes.data || []) as { name: string }[]).map((t) => t.name));
+  // A call back already on the phone list (they gave a time): the phone handles it.
+  const phoneAgain = new Set(((queuedRes.data || []) as { lead_id: string }[]).map((r) => r.lead_id));
+
+  for (const call of calls) {
+    if (!ctx.hasTime()) return;
+    const at = new Date(now).toISOString();
+    const skip = () => { done[call.id] = at; };
+    if (call.outcome === 'callback_requested' && phoneAgain.has(call.lead_id as string)) { skip(); continue; }
+
+    // Their WhatsApp chat: by lead, else by phone.
+    const { data: convs } = await admin.from('relay_conversations').select('id, lead_id, phone_e164, last_message_at')
+      .eq('workspace_id', ws).or(`lead_id.eq.${call.lead_id},phone_e164.eq.${call.phone_e164}`)
+      .order('last_message_at', { ascending: false }).limit(1);
+    const conv = ((convs || []) as { id: string; lead_id: string | null; phone_e164: string; last_message_at: string | null }[])[0];
+    if (!conv) { skip(); continue; }
+
+    const [state, leadRes, suppRes, meetings, sentRes, saidRes, autoRes, eco] = await Promise.all([
+      loadState(admin, ws, conv.id),
+      admin.from('leads').select('id, full_name, stage, visa_type, eligibility, retired_at, tags').eq('id', call.lead_id as string).maybeSingle(),
+      admin.from('relay_suppressions').select('id').eq('workspace_id', ws).eq('phone_e164', conv.phone_e164).limit(1),
+      meetingsFor(admin, ws, { leadId: call.lead_id, phoneE164: conv.phone_e164, email: null }),
+      admin.from('relay_messages').select('template_name').eq('conversation_id', conv.id).eq('direction', 'out')
+        .in('template_name', AI_CALL_FIRST_TEMPLATES).neq('status', 'failed')
+        .gte('created_at', new Date(now - 7 * 86_400_000).toISOString()).limit(20),
+      admin.from('relay_messages').select('body').eq('conversation_id', conv.id).eq('direction', 'in')
+        .not('body', 'is', null).order('created_at', { ascending: false }).limit(30),
+      admin.from('relay_messages').select('id').eq('conversation_id', conv.id).eq('direction', 'out').is('sent_by', null)
+        .neq('status', 'failed').gte('created_at', new Date(now - CROSS_ENGINE_GAP_MS).toISOString()).limit(1),
+      ecosystemStatesByConv(admin, [conv.id], now),
+    ]);
+    const lead = leadRes.data as { full_name: string | null; stage: string | null; visa_type: string | null; eligibility: string | null; retired_at: string | null; tags: string[] | null } | null;
+    if (!lead || lead.retired_at || CLOSED_STAGES.has((lead.stage || '').toLowerCase()) || (lead.tags || []).includes('australia')) { skip(); continue; }
+    if ((suppRes.data || []).length || state.noChase || state.status === 'off') { skip(); continue; }
+    if (meetings.some((m) => m.status === 'upcoming')) { skip(); continue; }
+    if (((saidRes.data || []) as { body: string }[]).some((m) => NO_CHASE_RE.test(m.body || ''))) { skip(); continue; }
+    if (state.status !== 'active' || state.plan) continue;                     // a human has it, or a reply is mid-flight: try next run
+
+    const hadOneThisWeek = ((sentRes.data || []) as { template_name: string }[]).length > 0;
+    const busyInbox = (autoRes.data || []).length > 0 || heldByEcosystem(eco.get(conv.id), now)
+      || idx.followSent.n >= FOLLOW_UP_DAILY_CAP;
+    const template = hadOneThisWeek || busyInbox ? undefined : AI_CALL_FIRST_TEMPLATES.find((t) => ready.has(t));
+    const name = lead.full_name || call.name || 'Customer';
+    const why = call.outcome === 'no_conversation' ? 'answered but could not be heard'
+      : call.outcome === 'callback_requested' ? `asked for a call back or WhatsApp${call.callback_note ? ` (${call.callback_note.slice(0, 80)})` : ''}`
+      : 'spoke but did not book';
+
+    if (template) {
+      const r = await sendTemplateToLead(admin, {
+        workspaceId: ws, conversationId: conv.id, phoneE164: conv.phone_e164,
+        templateName: template, language: 'en',
+        lead: { full_name: lead.full_name, visa_type: lead.visa_type },
+      }, ctx);
+      if (r.timedOut) continue;
+      if (!r.ok) { skip(); record(idx, state, { conversationId: conv.id, name, kind: 'follow-up', note: `After the AI call (${why}): WhatsApp could not be sent (${r.error || 'unknown'}).` }, at); await saveState(durable, ws, conv.id, state); continue; }
+      report.followUps++;
+      idx.followSent.n += 1;
+    }
+    // Then the normal call-booking chase, its next step two days on at the earliest.
+    const f = idx.followUps[conv.id];
+    // Someone whose chase already ran its course is not put through it again: the one message is enough.
+    if (!f && !(idx.chased ??= {})[conv.id]) {
+      idx.followUps[conv.id] = { since: at, step: 0, name, phone: conv.phone_e164, leadId: call.lead_id, lastAt: at };
+    } else if (f && template) {
+      f.lastAt = at;                                                          // already in the chase: restart its clock
+    }
+    done[call.id] = at;
+    record(idx, state, { conversationId: conv.id, name, kind: 'follow-up',
+      note: `After the AI call (${why}): ${template ? `${template} sent on WhatsApp` : hadOneThisWeek ? 'no new message (they had one this week)' : busyInbox ? 'no new message (they got another message today)' : 'no template ready'}; the call-booking chase continues and the assistant books from their reply.` }, at);
+    await saveState(durable, ws, conv.id, state);
   }
 }
 
