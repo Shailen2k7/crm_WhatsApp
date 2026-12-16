@@ -22,7 +22,7 @@ import { ChevronDown, ChevronRight, Loader2, RefreshCw, RotateCw, MessageSquare,
  * the engine will not do. Only admins can change anything; the server checks.
  */
 
-type Key = 'new_lead_first' | 'no_reply_t1r' | 'no_reply_t2' | 'no_reply_t3' | 'no_reply_t4' | 'new_lead_first_ifv' | 'new_lead_first_aus';
+type Key = 'new_lead_first' | 'no_reply_t1r' | 'no_reply_t2' | 'no_reply_t3' | 'no_reply_t4' | 'new_lead_first_ifv' | 'new_lead_first_aus' | 'aus_a2' | 'aus_a3' | 'aus_a4';
 
 const TABS: { key: Key; label: string; title: string; when: string }[] = [
   { key: 'new_lead_first', label: 'T1', title: 'T1 — first message', when: 'Goes to every new lead except IFV and Australia leads, within minutes, at any hour.' },
@@ -31,7 +31,10 @@ const TABS: { key: Key; label: string; title: string; when: string }[] = [
   { key: 'no_reply_t3', label: 'T3', title: 'T3 — follow-up', when: '3 days after T1, if still no reply. 10am–7pm IST.' },
   { key: 'no_reply_t4', label: 'T4', title: 'T4 — last follow-up', when: '7 days after T1, if still no reply. The final message. 10am–7pm IST.' },
   { key: 'new_lead_first_ifv', label: 'IFV T1', title: 'IFV T1 — first message', when: 'Goes to every new IFV lead within minutes, at any hour, instead of the GTV T1. IFV leads get no T2–T4.' },
-  { key: 'new_lead_first_aus', label: 'AUS T1', title: 'Australia T1 — first message', when: 'Goes to new Australia campaign leads who filled the instant form and never wrote to us. Anyone who writes in is answered by the assistant with the Australia script. Australia leads get no GTV T1 or T2–T4.' },
+  { key: 'new_lead_first_aus', label: 'AUS T1', title: 'Australia T1 — first message', when: 'Goes to new Australia campaign leads who filled the instant form and never wrote to us. Anyone who writes in is answered by the assistant with the Australia script. Australia leads get no GTV T1 or T2–T4; they get A2–A4 instead.' },
+  { key: 'aus_a2', label: 'A2', title: 'A2 — Australia follow-up', when: '1 day after the Australia T1 (a1) arrived, if they have not replied. 10am–7pm IST.' },
+  { key: 'aus_a3', label: 'A3', title: 'A3 — Australia follow-up', when: '3 days after a1, if still no reply. 10am–7pm IST.' },
+  { key: 'aus_a4', label: 'A4', title: 'A4 — last Australia follow-up', when: '7 days after a1, if still no reply. The final message. 10am–7pm IST.' },
 ];
 
 const STEP_DAY: Record<Key, string> = {
@@ -42,6 +45,9 @@ const STEP_DAY: Record<Key, string> = {
   no_reply_t4: 'Day 7',
   new_lead_first_ifv: 'Day 0 · IFV',
   new_lead_first_aus: 'Day 0 · Australia',
+  aus_a2: 'Day 1',
+  aus_a3: 'Day 3',
+  aus_a4: 'Day 7',
 };
 
 interface Overview {

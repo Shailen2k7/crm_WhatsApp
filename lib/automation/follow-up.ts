@@ -59,7 +59,7 @@ export type ChaseKey = (typeof CHASE_KEYS)[number];
  * the T2→T4 chain start counting — anchored on the DELIVERED attempt.
  */
 export const T1R_KEY = 'no_reply_t1r' as const;
-export type AnyChaseKey = ChaseKey | typeof T1R_KEY;
+export type AnyChaseKey = ChaseKey | typeof T1R_KEY | AusChaseKey;
 /** How close a failed message must be to an attempt to count as that attempt failing. */
 export const FAIL_MATCH_MS = 30 * 60_000;
 
@@ -82,12 +82,45 @@ export const STEP_GAP_MS: Record<ChaseKey, number> = {
   no_reply_t3: CHASE_OFFSET_MS.no_reply_t3 - CHASE_OFFSET_MS.no_reply_t2,     // 2 days after T2
   no_reply_t4: CHASE_OFFSET_MS.no_reply_t4 - CHASE_OFFSET_MS.no_reply_t3,     // 4 days after T3
 };
+// ---- TRACKS (Shailen, 16 Dec 2026) -----------------------------------------
+// The same engine now runs two chases. GTV: T1 → T2 → T3 → T4, exactly as
+// before (the default everywhere, so nothing about it changed). AUSTRALIA:
+// a1 (the Australia T1) → a2 → a3 → a4 on the same days, with every stop rule
+// of the GTV chase, minus the T1 redelivery: an a1 Meta refused is not chased.
+export const AUS_CHASE_KEYS = ['aus_a2', 'aus_a3', 'aus_a4'] as const;
+export type AusChaseKey = (typeof AUS_CHASE_KEYS)[number];
+export interface ChaseTrack {
+  name: 'gtv' | 'aus';
+  /** The first-message rule whose successful sends are the entry tickets. */
+  t1Key: string;
+  steps: readonly AnyChaseKey[];
+  offsets: Partial<Record<AnyChaseKey, number>>;
+  gaps: Partial<Record<AnyChaseKey, number>>;
+  /** The T1 redelivery step, or null when a refused first message is simply not chased. */
+  t1rKey: typeof T1R_KEY | null;
+  /** The hand-picked backfill list in relay_settings, or null for none. */
+  backfillKey: string | null;
+}
+
 /** T1s older than this are no longer scanned (the chase is long over for them). */
 export const CHASE_HORIZON_DAYS = 30;
 /** Attempts per step: the first try plus two retries, then the chain ends. */
 export const CHASE_MAX_ATTEMPTS = 3;
 /** Wait after attempt N (1-based) before attempt N+1. */
 export const CHASE_RETRY_BACKOFF_MS = [0, 30 * 60_000, 4 * 3_600_000];
+
+export const GTV_TRACK: ChaseTrack = {
+  name: 'gtv', t1Key: 'new_lead_first', steps: CHASE_KEYS, offsets: CHASE_OFFSET_MS, gaps: STEP_GAP_MS,
+  t1rKey: T1R_KEY, backfillKey: 'no_reply_chase_backfill',
+};
+export const AUS_TRACK: ChaseTrack = {
+  name: 'aus', t1Key: 'new_lead_first_aus', steps: AUS_CHASE_KEYS,
+  offsets: { aus_a2: 1 * DAY, aus_a3: 3 * DAY, aus_a4: 7 * DAY },
+  gaps: { aus_a2: 1 * DAY, aus_a3: 2 * DAY, aus_a4: 4 * DAY },
+  t1rKey: null, backfillKey: null,
+};
+/** Every rule key a track reads. */
+export const trackKeys = (t: ChaseTrack): string[] => [...t.steps, ...(t.t1rKey ? [t.t1rKey] : [])];
 
 // Settle reasons — written once to relay_automation_sent, shown in reports.
 export const SETTLE = {
@@ -173,6 +206,8 @@ export interface ChasePlanInput {
   backfillPhones: Set<string>;
   /** Which steps are switched on; a step off = the chain pauses there. */
   enabledKeys: Set<string>;
+  /** Which chase (default GTV T2–T4). */
+  track?: ChaseTrack;
 }
 
 export interface ChaseUpcoming {
@@ -222,9 +257,11 @@ export function chaseRetryDue(row: Pick<ChaseHistRow, 'attempts' | 'sent_at'>, n
  * cannot see. When in doubt, include.
  */
 export function chaseCandidates(input: {
-  now: number; activatedAtMs: number; t1Done: T1Done[]; history: ChaseHistRow[]; backfillPhones: Set<string>;
+  now: number; activatedAtMs: number; t1Done: T1Done[]; history: ChaseHistRow[]; backfillPhones: Set<string>; track?: ChaseTrack;
 }): Set<string> {
   const { now, activatedAtMs, t1Done, history, backfillPhones } = input;
+  const track = input.track ?? GTV_TRACK;
+  const lastStep = track.steps[track.steps.length - 1];
   const hist = new Map<string, ChaseHistRow>();
   for (const h of history) hist.set(`${h.automation_key}:${h.phone_e164}`, h);
   const horizonMs = now - CHASE_HORIZON_DAYS * DAY;
@@ -238,11 +275,11 @@ export function chaseCandidates(input: {
     if (isBackfill && !backfillPhones.has(t1.phoneE164)) continue;
     if (t1.sentAtMs < horizonMs && !isBackfill) continue;
 
-    if (over(hist.get(`${T1R_KEY}:${t1.phoneE164}`) || null)) continue;     // T1 can never arrive
+    if (track.t1rKey && over(hist.get(`${track.t1rKey}:${t1.phoneE164}`) || null)) continue;     // T1 can never arrive
     let finished = false;
-    for (const key of CHASE_KEYS) {
+    for (const key of track.steps) {
       const row = hist.get(`${key}:${t1.phoneE164}`) || null;
-      if (row?.ok) { if (key === 'no_reply_t4') finished = true; continue; } // done → next step
+      if (row?.ok) { if (key === lastStep) finished = true; continue; } // done → next step
       if (over(row)) finished = true;                                        // chase ended here
       break;
     }
@@ -253,6 +290,8 @@ export function chaseCandidates(input: {
 
 export function planChase(input: ChasePlanInput): ChasePlan {
   const { now, activatedAtMs, t1Done, history, facts, backfillPhones, enabledKeys } = input;
+  const track = input.track ?? GTV_TRACK;
+  const gtv = track.name === 'gtv';
   const jobs: ChaseJob[] = [];
   const settles: ChaseSettle[] = [];
   const skipped: string[] = [];
@@ -288,12 +327,16 @@ export function planChase(input: ChasePlanInput): ChasePlan {
     // Interakt accepting the send is not delivery: Meta can refuse minutes
     // later (the webhook stamps the message row failed). The chase must never
     // "remind" someone about a message they never received.
-    const t1r = hist.get(`${T1R_KEY}:${t1.phoneE164}`) || null;
+    const t1r = track.t1rKey ? hist.get(`${track.t1rKey}:${t1.phoneE164}`) || null : null;
     const lastAttemptMs = t1r?.ok ? new Date(t1r.sent_at).getTime() : t1.sentAtMs;
     const lastAttemptFail = failNear(lastAttemptMs);
     let deliveredMs: number | null = null;
     if (!lastAttemptFail) {
       deliveredMs = lastAttemptMs;              // accepted and never refused → it arrived
+    } else if (!track.t1rKey) {
+      // Australia: a first message Meta refused is not chased (no redelivery step).
+      settle(track.steps[0], SETTLE.t1Failed(lastAttemptFail.code || 'unknown'));
+      continue;
     } else {
       // The latest T1 attempt was refused. Redeliver — or stop — by the rules.
       const key = T1R_KEY;
@@ -336,7 +379,7 @@ export function planChase(input: ChasePlanInput): ChasePlan {
     // Walk the chain to the first step that still needs doing.
     let prevSentMs = deliveredMs;
     let chainOk = true;
-    for (const key of CHASE_KEYS) {
+    for (const key of track.steps) {
       const row = hist.get(`${key}:${t1.phoneE164}`) || null;
 
       if (row?.ok) { prevSentMs = new Date(row.sent_at).getTime(); continue; }  // done → next step
@@ -346,7 +389,7 @@ export function planChase(input: ChasePlanInput): ChasePlan {
       if (row && (row.attempts ?? 1) >= CHASE_MAX_ATTEMPTS) { chainOk = false; break; }
 
       // This is the step to do. Is it due?
-      const dueMs = Math.max(anchorMs + CHASE_OFFSET_MS[key], prevSentMs + STEP_GAP_MS[key]);
+      const dueMs = Math.max(anchorMs + (track.offsets[key] ?? 0), prevSentMs + (track.gaps[key] ?? 0));
       if (now < dueMs) {                                                        // not yet — wait
         upcoming.push({ key, phoneE164: t1.phoneE164, leadId: t1.leadId, name: f.name, dueMs, wait: 'time' });
         chainOk = false; break;
@@ -356,7 +399,7 @@ export function planChase(input: ChasePlanInput): ChasePlan {
         // Only people the stop checks would still let through are "waiting".
         const stopped = (f.lastInboundMs !== null && f.lastInboundMs > t1.sentAtMs)
           || (f.lastTeamOutMs !== null && f.lastTeamOutMs > Math.max(t1.sentAtMs, activatedAtMs))
-          || (!!f.stage && HUMAN_STAGES.has(f.stage)) || !!f.spotlight || f.suppressed || !!f.ecosystem?.stopped || !!f.australia;
+          || (!!f.stage && HUMAN_STAGES.has(f.stage)) || !!f.spotlight || f.suppressed || !!f.ecosystem?.stopped || (gtv && !!f.australia);
         if (!stopped) upcoming.push({ key, phoneE164: t1.phoneE164, leadId: t1.leadId, name: f.name, dueMs, wait: 'off' });
         chainOk = false; break;
       }
@@ -385,7 +428,7 @@ export function planChase(input: ChasePlanInput): ChasePlan {
         settles.push({ key, phoneE164: t1.phoneE164, leadId: t1.leadId, reason: SETTLE.optedOut });
         chainOk = false; break;
       }
-      if (f.australia) {
+      if (gtv && f.australia) {
         settles.push({ key, phoneE164: t1.phoneE164, leadId: t1.leadId, reason: SETTLE.australia });
         chainOk = false; break;
       }

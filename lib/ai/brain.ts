@@ -65,6 +65,15 @@ export function isAustraliaChat(lead: Pick<LeadFacts, 'tags'> | null, messages: 
 export type DecisionAction = 'reply' | 'verdict' | 'book' | 'handoff' | 'wait';
 export type DecisionVerdict = 'none' | 'gtv_eligible' | 'gtv_highly_eligible' | 'not_eligible_offer_ifv' | 'not_eligible'
   | 'doctor_plab' | 'dentist_ore' | 'ifv_eligible';
+/** The Qualifier's "3 quick questions" templates (16 Dec 2026): a short answer to them counts as a profile. */
+export const QUALIFY_TEMPLATES = ['qq1'];
+/** The last quick-questions message, and whether they answered it. */
+export function quickAnswer(messages: Pick<ChatMessage, 'direction' | 'body' | 'template_name' | 'created_at'>[]): { askedAt: string | null; answered: boolean } {
+  let at = -1;
+  messages.forEach((m, i) => { if (m.direction === 'out' && QUALIFY_TEMPLATES.includes(m.template_name || '')) at = i; });
+  if (at < 0) return { askedAt: null, answered: false };
+  return { askedAt: messages[at].created_at, answered: messages.slice(at + 1).some((m) => m.direction === 'in' && (m.body || '').trim().length >= 8) };
+}
 /** Verdicts that need no CV: a doctor or dentist saying so is enough. */
 const NO_CV_VERDICTS: DecisionVerdict[] = ['doctor_plab', 'dentist_ore'];
 export interface Decision {
@@ -168,6 +177,7 @@ export function buildPrompt(ctx: ChatContext): Anthropic.Beta.BetaContentBlockPa
     lead ? `In the CRM: stage "${lead.stage || 'none'}", interested in ${ctx.australia ? 'Australian PR' : /ifv|innovator/i.test(lead.visa_type || '') ? 'the Innovator Founder Visa' : 'the Global Talent Visa'}, source ${lead.source || 'unknown'}.` : 'Not in the CRM yet.',
     `Email on file: ${lead?.email || emailInChat || ''}`,
     `Verdict already given in this chat: ${already || 'none yet'}.`,
+    (() => { const q = quickAnswer(ctx.messages); return q.askedAt ? `Quick profile questions (qq1) sent ${stamp(q.askedAt)}: ${q.answered ? 'they answered (see the chat), so their answer is their profile' : 'no answer yet'}.` : ''; })(),
     `Booking link already sent: ${ctx.messages.some((m) => m.direction === 'out' && /crm\.migrizo\.com\/book/.test(m.body || '')) ? 'yes' : 'no'}.`,
     `Call booked: ${upcoming.length ? upcoming.map((m) => describeSlot(m.starts_at, ctx.phoneE164)).join('; ') : 'none'}.`,
     `Calls already held: ${held.length ? held.map((m) => describeSlot(m.starts_at, ctx.phoneE164)).join('; ') : 'none'}.`,
@@ -362,6 +372,7 @@ export function checkDecision(d: Decision, ctx: ChatContext): Checked {
   if (d.action === 'verdict') {
     if (ctx.australia || d.verdict === 'none' || verdictInThread(ctx.messages) || ctx.state.verdict) return reviewCall();
     const hasProfile = ctx.files.some((f) => f.pdfBase64 || f.imageBase64 || (f.text && f.text.length > 200))
+      || quickAnswer(ctx.messages).answered
       || ctx.messages.filter((m) => m.direction === 'in' && !/filled (in|out) your form/i.test(m.body || '')).map((m) => m.body || '').join(' ').length > 100;
     if (!hasProfile && !NO_CV_VERDICTS.includes(d.verdict)) {
       return instead(`Could you please share your updated CV here${first ? `, ${first}` : ''}? A PDF works best, or a short summary of your current role, field, years of experience and qualifications.`,

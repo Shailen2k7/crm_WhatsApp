@@ -30,9 +30,10 @@ const KIND_TONE: Record<string, [string, string]> = {
   'handed over': ['var(--amber-bg)', 'var(--amber)'],
   alerted: ['var(--amber-bg)', 'var(--amber)'],
   'follow-up': ['var(--teal-bg)', 'var(--teal-ink)'],
+  qualify: ['var(--teal-bg)', 'var(--teal-ink)'],
 };
 
-function Toggle({ on, disabled, onClick, label }: { on: boolean; disabled?: boolean; onClick: () => void; label: string }) {
+export function Toggle({ on, disabled, onClick, label }: { on: boolean; disabled?: boolean; onClick: () => void; label: string }) {
   return (
     <button
       role="switch" aria-checked={on} aria-label={`${label} ${on ? 'on' : 'off'}`} disabled={disabled} onClick={onClick}
@@ -43,7 +44,7 @@ function Toggle({ on, disabled, onClick, label }: { on: boolean; disabled?: bool
   );
 }
 
-function Tile({ label, value, warn }: { label: string; value: number; warn?: boolean }) {
+export function Tile({ label, value, warn }: { label: string; value: number; warn?: boolean }) {
   return (
     <div style={{ background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 12, padding: '11px 13px', minWidth: 0 }}>
       <div style={{ fontSize: 11, color: 'var(--muted)', fontWeight: 650 }}>{label}</div>

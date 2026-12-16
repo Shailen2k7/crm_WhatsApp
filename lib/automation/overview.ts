@@ -16,12 +16,12 @@
 // =============================================================================
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { loadChaseRules, loadChaseFacts } from './chase-data';
-import { planChase, chaseCandidates } from './follow-up';
+import { planChase, chaseCandidates, AUS_TRACK, GTV_TRACK, AUS_CHASE_KEYS } from './follow-up';
 import { findUndeliveredT1, type UndeliveredT1 } from './undelivered';
 import { chunk, inParallel } from './parallel';
 import { T1_KEY, T1_KEYS } from './first-message';
 
-export const OVERVIEW_KEYS = ['new_lead_first', 'new_lead_first_ifv', 'new_lead_first_aus', 'no_reply_t1r', 'no_reply_t2', 'no_reply_t3', 'no_reply_t4'];
+export const OVERVIEW_KEYS = ['new_lead_first', 'new_lead_first_ifv', 'new_lead_first_aus', 'no_reply_t1r', 'no_reply_t2', 'no_reply_t3', 'no_reply_t4', ...AUS_CHASE_KEYS];
 const SEND_START_HOUR = 10;
 const SEND_END_HOUR = 19;
 
@@ -46,17 +46,18 @@ type StoppedItem = { leadId: string | null; phone: string; at: string; reason: s
 
 /** Who is next for a chase step, from the engine's own planner. */
 async function nextFor(admin: SupabaseClient, ws: string, key: string, now: number): Promise<NextItem[]> {
-  const loaded = await loadChaseRules(admin, ws, now);
+  const track = (AUS_CHASE_KEYS as readonly string[]).includes(key) ? AUS_TRACK : GTV_TRACK;
+  const loaded = await loadChaseRules(admin, ws, now, track);
   if (!loaded) return [];
   // Only people whose chase is not over — the same narrowing the engine uses.
   // Someone whose chase is over can never be "next", so the list is identical.
   const { backfillPhones, t1Rows, history, facts } = await loadChaseFacts(admin, {
-    ws, now, activatedAtMs: loaded.activatedAtMs,
-    pick: (cheap) => chaseCandidates({ now, activatedAtMs: loaded.activatedAtMs, ...cheap, t1Done: [...cheap.t1Rows.values()] }),
+    ws, now, activatedAtMs: loaded.activatedAtMs, track,
+    pick: (cheap) => chaseCandidates({ now, activatedAtMs: loaded.activatedAtMs, ...cheap, t1Done: [...cheap.t1Rows.values()], track }),
   });
   const plan = planChase({
     now, activatedAtMs: loaded.activatedAtMs, t1Done: [...t1Rows.values()], history, facts, backfillPhones,
-    enabledKeys: loaded.enabledKeys,
+    enabledKeys: loaded.enabledKeys, track,
   });
   const due = plan.jobs.filter((j) => j.key === key).map((j) => ({
     leadId: j.leadId, phone: j.phoneE164, name: j.name, at: new Date(nextSendSlot(now)).toISOString(), state: 'due',

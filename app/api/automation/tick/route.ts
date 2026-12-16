@@ -16,8 +16,8 @@ import {
   type HistoryRow, type Job, type LeadRow,
 } from '@/lib/automation/first-message';
 import {
-  planChase, chaseCandidates, CHASE_MAX_ATTEMPTS,
-  type AnyChaseKey, type ChaseJob,
+  planChase, chaseCandidates, CHASE_MAX_ATTEMPTS, GTV_TRACK, AUS_TRACK,
+  type AnyChaseKey, type ChaseJob, type ChaseTrack,
 } from '@/lib/automation/follow-up';
 import { loadChaseRules, loadChaseFacts } from '@/lib/automation/chase-data';
 import { planNurture, templateOfStep, NURTURE_KEYS, NURTURE_MAX_ATTEMPTS } from '@/lib/automation/nurture';
@@ -678,16 +678,17 @@ async function chasedByAssistant(admin: Admin, ws: string): Promise<{ phones: Se
 async function runChase(
   admin: Admin, durable: Admin, ctx: RunContext,
   opts: { dryRun: boolean; workspaceId: string | null; suppressed: { workspace_id: string; phone_e164: string }[] },
+  track: ChaseTrack = GTV_TRACK,
 ): Promise<Record<string, unknown> | null> {
   const { dryRun, workspaceId } = opts;
   const now = Date.now();
 
   // ---- the rules (one row per step). Off = inert; a dry run still reads them
   // so the trial can show the plan before anything is switched on.
-  const loaded = await loadChaseRules(admin, workspaceId, now);
+  const loaded = await loadChaseRules(admin, workspaceId, now, track);
   if (!loaded) return null;
   const { ws, ruleByKey, activatedAtMs } = loaded;
-  const out: Record<string, unknown> = { workspace: ws, key: 'no_reply_chase', sent: 0, skipped: [] as string[] };
+  const out: Record<string, unknown> = { workspace: ws, key: track.name === 'gtv' ? 'no_reply_chase' : 'aus_chase', sent: 0, skipped: [] as string[] };
   const skipped = out.skipped as string[];
 
   const enabledKeys = new Set(loaded.enabledKeys);
@@ -703,15 +704,15 @@ async function runChase(
   // ---- the facts — the same loader the Automation screen uses ---------------
   // Facts only for people who could be due on this run — see chaseCandidates.
   const { backfillPhones, t1Rows, history, facts } = await loadChaseFacts(admin, {
-    ws, now, activatedAtMs, suppressed: opts.suppressed,
-    pick: (cheap) => chaseCandidates({ now, activatedAtMs, ...cheap, t1Done: [...cheap.t1Rows.values()] }),
+    ws, now, activatedAtMs, suppressed: opts.suppressed, track,
+    pick: (cheap) => chaseCandidates({ now, activatedAtMs, ...cheap, t1Done: [...cheap.t1Rows.values()], track }),
   });
   out.examined = facts.size;
   if (!t1Rows.size) { out.note = 'Nobody in the chase window.'; return out; }
 
   // ---- the decision -----------------------------------------------------------
   const plan = planChase({
-    now, activatedAtMs, t1Done: [...t1Rows.values()], history, facts, backfillPhones, enabledKeys,
+    now, activatedAtMs, t1Done: [...t1Rows.values()], history, facts, backfillPhones, enabledKeys, track,
   });
   skipped.push(...plan.skipped);
 
@@ -1398,6 +1399,9 @@ async function runSoloPass(kind: 'chase' | 'nurture' | 'cold' | 'community' | 'm
       dryRun: opts.dryRun, workspaceId: opts.workspaceId,
       suppressed: (supp || []) as { workspace_id: string; phone_e164: string }[],
     };
+    // The chase run does the Australia chase (a2–a4, small and quick) first,
+    // then the GTV T2–T4 exactly as before.
+    const ausReport = kind === 'chase' ? await runChase(admin, lockAdmin, ctx, runOpts, AUS_TRACK) : null;
     const report = kind === 'chase'
       ? await runChase(admin, lockAdmin, ctx, runOpts)
       : kind === 'cold'
@@ -1410,7 +1414,7 @@ async function runSoloPass(kind: 'chase' | 'nurture' | 'cold' | 'community' | 'm
     return NextResponse.json({
       ok: true, pass: kind, dryRun: opts.dryRun,
       ms: ctx.elapsedMs(), sendsUsed: MAX_SENDS_PER_RUN - ctx.sendsLeft(),
-      report: report ? [report] : [],
+      report: [report, ausReport].filter(Boolean),   // GTV first: the scheduler logs report[0]
     });
   } catch (e) {
     const timedOut = isTimeoutError(e);

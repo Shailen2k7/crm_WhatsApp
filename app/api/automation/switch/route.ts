@@ -18,7 +18,7 @@ import { createAdminClient } from '@/lib/supabase/admin';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-const SWITCH_KEYS = ['new_lead_first', 'new_lead_first_ifv', 'new_lead_first_aus', 'no_reply_t1r', 'no_reply_t2', 'no_reply_t3', 'no_reply_t4'] as const;
+const SWITCH_KEYS = ['new_lead_first', 'new_lead_first_ifv', 'new_lead_first_aus', 'no_reply_t1r', 'no_reply_t2', 'no_reply_t3', 'no_reply_t4', 'aus_a2', 'aus_a3', 'aus_a4'] as const;
 type SwitchKey = (typeof SWITCH_KEYS)[number];
 const MAX_CAP = 500;
 

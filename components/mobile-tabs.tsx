@@ -13,7 +13,7 @@
 // =============================================================================
 import { useState } from 'react';
 import {
-  MessageSquare, Users, FileText, Zap, Menu, X, LayoutTemplate, Megaphone, Bot, Settings,
+  MessageSquare, Users, FileText, Zap, Menu, X, LayoutTemplate, Megaphone, Bot, Trophy, Settings,
 } from 'lucide-react';
 import type { RailKey } from './rail';
 
@@ -32,6 +32,7 @@ const MENU_ITEMS: { key: RailKey; label: string; Icon: typeof MessageSquare; hin
   { key: 'templates', label: 'Templates', Icon: LayoutTemplate, hint: 'Approved messages' },
   { key: 'broadcast', label: 'Broadcast', Icon: Megaphone, hint: 'One message to many' },
   { key: 'assistant', label: 'Assistant', Icon: Bot, hint: 'Replies and books calls by itself' },
+  { key: 'team', label: 'Team', Icon: Trophy, hint: 'Scoreboard and the agents at work' },
   { key: 'settings', label: 'Settings', Icon: Settings, hint: 'Account & notifications' },
 ];
 

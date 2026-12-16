@@ -19,6 +19,7 @@ import { TemplatesPanel } from './templates-panel';
 import { FilesPanel } from './files-panel';
 import { BroadcastPanel } from './broadcast-panel';
 import { AiPanel } from './ai-panel';
+import { TeamPanel } from './team-panel';
 import { MobileTabs, MobileHeader } from './mobile-tabs';
 import { BellRing, X } from 'lucide-react';
 
@@ -612,6 +613,8 @@ export function RelayShell({
           <BroadcastPanel isMobile={isMobile} isAdmin={role === 'admin'} onOpenChat={(leadId) => { setNav('chat'); setSelectedKey(leadId); }} />
         ) : nav === 'assistant' ? (
           <AiPanel isMobile={isMobile} onOpenChat={(key) => { setNav('chat'); setSelectedKey(key); }} />
+        ) : nav === 'team' ? (
+          <TeamPanel isMobile={isMobile} onOpenChat={(key) => { setNav('chat'); setSelectedKey(key); }} />
         ) : (
           <SettingsPanel
             user={user}

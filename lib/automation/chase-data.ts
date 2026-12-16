@@ -12,7 +12,7 @@
 // =============================================================================
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
-  CHASE_KEYS, T1R_KEY, CHASE_HORIZON_DAYS,
+  CHASE_HORIZON_DAYS, GTV_TRACK, trackKeys, type ChaseTrack,
   type AnyChaseKey, type ChaseHistRow, type PersonFacts, type T1Done,
 } from './follow-up';
 import { ecosystemStatesByConv } from './ecosystem';
@@ -28,8 +28,8 @@ export interface ChaseRules {
   activatedAtMs: number;
 }
 
-export async function loadChaseRules(admin: SupabaseClient, workspaceId: string | null, now: number): Promise<ChaseRules | null> {
-  let q = admin.from('relay_automations').select('*').in('key', [...CHASE_KEYS, T1R_KEY]);
+export async function loadChaseRules(admin: SupabaseClient, workspaceId: string | null, now: number, track: ChaseTrack = GTV_TRACK): Promise<ChaseRules | null> {
+  let q = admin.from('relay_automations').select('*').in('key', trackKeys(track));
   if (workspaceId) q = q.eq('workspace_id', workspaceId);
   const { data, error } = await q;
   if (error) throw new Error(`chase rules: ${error.message}`);
@@ -62,14 +62,18 @@ export async function loadChaseFacts(
      * nothing (it shows everyone).
      */
     pick?: (cheap: { t1Rows: Map<string, T1Done>; history: ChaseHistRow[]; backfillPhones: Set<string> }) => Set<string>;
+    /** Which chase (default GTV T2–T4). */
+    track?: ChaseTrack;
   },
 ): Promise<ChaseFacts> {
   const { ws, now, activatedAtMs } = opts;
+  const track = opts.track ?? GTV_TRACK;
 
   // ---- entry tickets: successful T1s, plus the hand-picked backfill ---------
   const sinceIso = new Date(now - CHASE_HORIZON_DAYS * 86_400_000).toISOString();
-  const { data: bfRow } = await admin.from('relay_settings')
-    .select('value').eq('workspace_id', ws).eq('key', 'no_reply_chase_backfill').maybeSingle();
+  const { data: bfRow } = track.backfillKey
+    ? await admin.from('relay_settings').select('value').eq('workspace_id', ws).eq('key', track.backfillKey).maybeSingle()
+    : { data: null as { value: unknown } | null };
   // relay_settings.value is a TEXT column: the list arrives as a JSON string.
   let backfillPhones = new Set<string>();
   try {
@@ -80,10 +84,10 @@ export async function loadChaseFacts(
   const t1Cols = 'lead_id, phone_e164, sent_at, ok';
   const [recentT1, ...bfParts] = await Promise.all([
     admin.from('relay_automation_sent').select(t1Cols)
-      .eq('workspace_id', ws).eq('automation_key', 'new_lead_first').eq('ok', true)
+      .eq('workspace_id', ws).eq('automation_key', track.t1Key).eq('ok', true)
       .gte('sent_at', sinceIso).limit(5000),               // a month of leads: ~750 today
     ...chunk([...backfillPhones], 100).map((ps) => admin.from('relay_automation_sent').select(t1Cols)
-      .eq('workspace_id', ws).eq('automation_key', 'new_lead_first').eq('ok', true).in('phone_e164', ps)),
+      .eq('workspace_id', ws).eq('automation_key', track.t1Key).eq('ok', true).in('phone_e164', ps)),
   ]);
   if (recentT1.error) throw new Error(`chase t1: ${recentT1.error.message}`);
   const t1Rows = new Map<string, T1Done>();
@@ -100,7 +104,7 @@ export async function loadChaseFacts(
   const histParts = await Promise.all(chunk([...t1Rows.keys()], 100).map((ps) =>
     admin.from('relay_automation_sent')
       .select('id, automation_key, lead_id, phone_e164, ok, attempts, sent_at, error')
-      .eq('workspace_id', ws).in('automation_key', [...CHASE_KEYS, T1R_KEY]).in('phone_e164', ps).limit(1000)));
+      .eq('workspace_id', ws).in('automation_key', trackKeys(track)).in('phone_e164', ps).limit(1000)));
   const history: ChaseHistRow[] = [];
   for (const part of histParts) {
     if (part.error) throw new Error(`chase history: ${part.error.message}`);
