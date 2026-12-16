@@ -7,7 +7,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { loadConfig, loadIndex } from '@/lib/ai/store';
 import { loadSummary, loadDecisions } from '@/lib/planner/planner';
-import { loadState } from '@/lib/ai/store';
+import { loadState, loadStates } from '@/lib/ai/store';
 import { loadAgents, loadRules, RULE, DAY, ms, istDay, short } from '@/lib/agents/common';
 import { AGENTS, AGENT_NAME, ASSIGNEE, type AgentId } from './names';
 import { agentQueuedToday, riyaAuto } from './riya';
@@ -133,7 +133,10 @@ export async function buildBoard(admin: SupabaseClient, ws: string, now: number)
   const suggest = (a: AgentId | 'shailen', n = 6): Line[] => forAgent(a).slice(0, n).map((d) => ({ at: d.at, text: `${first(d.name)} — ${short(d.reason, 90)}`, leadId: d.leadId }));
   const jamesToday = actToday.filter((a) => a.kind !== 'qualify' && a.kind !== 'wait');
   const followUps = Object.entries(idx.followUps || {});
-  const holds = Object.entries(idx.holds || {});
+  // The Assistant's list can still hold chats a teammate already gave back or closed (a run that was mid-flight
+  // saves its copy): the chat's own record decides, exactly as on the Assistant page.
+  const holdStates = await loadStates(admin, ws, Object.keys(idx.holds || {}));
+  const holds = Object.entries(idx.holds || {}).filter(([conv]) => holdStates.get(conv)?.status === 'hold');
   const callOn = !!(callCfg.data as { enabled: boolean } | null)?.enabled;
   const riyaSuggest = Math.max(0, dueFor('riya') - forAgent('riya').filter((d) => queuedLeadIds.has(d.leadId) || calledLeadIds.has(d.leadId)).length);
   const george = rules.get(RULE.noShow)?.enabled || rules.get(RULE.afterCall)?.enabled;
@@ -268,6 +271,6 @@ export async function ownerOf(admin: SupabaseClient, ws: string, conv: string, n
     const label: Record<string, string> = { ai_call: 'suggests a phone call', reply_now: 'reply needed', qualify: 'suggests the quick questions', nurture: 'nurture', send_template: `suggests ${d.template || 'a template'}`, team: 'needs you', wait: `wait ${d.inDays} day${d.inDays === 1 ? '' : 's'}`, stop: 'no more messages' };
     return { owner: to === 'shailen' ? 'Shailen' : 'Oliver', text: label[d.action] || d.action, reason: d.reason };
   }
-  return { owner: 'Oliver', text: 'not planned yet' };
+  return { owner: null, text: null };
 }
 

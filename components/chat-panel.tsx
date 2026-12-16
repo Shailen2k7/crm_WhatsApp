@@ -10,7 +10,7 @@ import {
   MoreHorizontal, Zap, Image as ImageIcon, Copy, ArrowLeftRight, Clock,
 } from 'lucide-react';
 import { AiChatPill } from './ai-panel';
-import { OwnerPill } from './team-panel';
+import { OwnerTag } from './team-panel';
 import { initialsOf, avatarTint, formatPhone } from '@/lib/phone';
 import type { Contact } from '@/lib/contacts';
 import { windowState, formatWindow } from '@/lib/interakt';
@@ -599,16 +599,17 @@ export function ChatPanel({
   return (
     <div style={{ position: 'relative', flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0, background: 'var(--chat)' }}>
       {/* Header */}
-      <header style={{ display: 'flex', alignItems: 'center', gap: 11, padding: '10px 14px', paddingTop: 'calc(10px + env(safe-area-inset-top))', background: 'var(--surface)', borderBottom: '1px solid var(--line)', flex: 'none' }}>
+      <header style={{ display: 'flex', alignItems: 'center', gap: isMobile ? 4 : 11, padding: isMobile ? '10px 8px' : '10px 14px', paddingTop: 'calc(10px + env(safe-area-inset-top))', background: 'var(--surface)', borderBottom: '1px solid var(--line)', flex: 'none' }}>
         {isMobile && (
           <button onClick={onBack} aria-label="Back" style={iconBtn}><ArrowLeft size={19} /></button>
         )}
-        <div style={{ width: 38, height: 38, borderRadius: 99, background: contact.unknown ? 'var(--surface-3)' : avatarTint(avatarSeed), color: contact.unknown ? 'var(--muted)' : '#fff', fontSize: 13, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', flex: 'none' }}>
+        <div style={{ width: isMobile ? 34 : 38, height: isMobile ? 34 : 38, borderRadius: 99, background: contact.unknown ? 'var(--surface-3)' : avatarTint(avatarSeed), color: contact.unknown ? 'var(--muted)' : '#fff', fontSize: 13, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', flex: 'none' }}>
           {contact.unknown ? '?' : initialsOf(contact.name)}
         </div>
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span style={{ fontSize: 14.5, fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{displayName}</span>
+        {/* The name always keeps room: the buttons on the right give way first. */}
+        <div style={{ flex: 1, minWidth: isMobile ? 96 : 150, marginLeft: isMobile ? 4 : 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+            <span style={{ fontSize: 14.5, fontWeight: 700, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{displayName}</span>
             {contact.unknown ? (
               <span style={{ fontSize: 10.5, fontWeight: 700, padding: '2px 7px', borderRadius: 99, background: 'var(--amber-bg)', color: 'var(--amber)', flex: 'none' }}>Not in CRM</span>
             ) : (
@@ -620,10 +621,12 @@ export function ChatPanel({
               )
             )}
           </div>
-          <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 1 }}>{formatPhone(contact.phoneE164)}</div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0, fontSize: 11.5, color: 'var(--muted)', marginTop: 2 }}>
+            <span style={{ whiteSpace: 'nowrap', flex: '0 0 auto', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}>{formatPhone(contact.phoneE164)}</span>
+            <OwnerTag conversationId={conversationId} compact={isMobile} />
+          </div>
         </div>
 
-        <OwnerPill conversationId={conversationId} compact={isMobile} />
         <AiChatPill conversationId={conversationId} compact={isMobile} />
         {!isMobile && <button aria-label="Search in conversation" style={iconBtn}><Search size={17} /></button>}
         <button

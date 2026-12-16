@@ -243,8 +243,13 @@ export function TeamPanel({ isMobile, onOpenChat }: { isMobile: boolean; onOpenC
   );
 }
 
-/** Who has this lead right now, in the chat header. */
-export function OwnerPill({ conversationId, compact }: { conversationId: string | null; compact?: boolean }) {
+/**
+ * Who has this lead right now — a quiet line under the name in the chat header,
+ * next to the phone number: a small coloured initial, the agent, what they are
+ * doing. It shortens itself when space is tight and never pushes the name out.
+ * Hover for the full reason. Nothing is shown until an agent actually has the lead.
+ */
+export function OwnerTag({ conversationId, compact }: { conversationId: string | null; compact?: boolean }) {
   const [o, setO] = useState<{ owner: string | null; text: string | null; reason?: string } | null>(null);
   useEffect(() => {
     setO(null);
@@ -259,11 +264,18 @@ export function OwnerPill({ conversationId, compact }: { conversationId: string 
     return () => { live = false; clearInterval(t); };
   }, [conversationId]);
   if (!o?.owner) return null;
+  const c = tint(o.owner);
   return (
-    <span title={`${o.owner} has this lead: ${o.text}${o.reason ? `. ${o.reason}` : ''}`}
-      style={{ display: 'inline-flex', alignItems: 'center', gap: 6, height: 26, padding: '0 10px 0 4px', borderRadius: 99, fontSize: 11, fontWeight: 750, flex: 'none', whiteSpace: 'nowrap', maxWidth: compact ? 120 : 230, overflow: 'hidden', ...tint(o.owner) }}>
-      <span style={{ width: 18, height: 18, borderRadius: 99, display: 'grid', placeItems: 'center', fontSize: 10, background: 'rgba(128,128,128,.18)' }}>{o.owner[0]}</span>
-      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{compact ? o.owner : `${o.owner} · ${o.text}`}</span>
+    <span title={`${o.owner}${o.text ? ` — ${o.text}` : ''}${o.reason ? `\n${o.reason}` : ''}`}
+      style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, overflow: 'hidden', cursor: 'default' }}>
+      <span aria-hidden style={{ width: 3, height: 3, borderRadius: 99, background: 'var(--muted)', opacity: 0.6, flex: 'none' }} />
+      <span aria-hidden style={{ width: 16, height: 16, borderRadius: 5, display: 'grid', placeItems: 'center', fontSize: 9.5, fontWeight: 800, flex: 'none', ...c }}>{o.owner[0]}</span>
+      {!compact && (
+        <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          <span style={{ fontWeight: 700, color: c.color }}>{o.owner}</span>
+          {o.text ? <span style={{ color: 'var(--muted)' }}> · {o.text}</span> : null}
+        </span>
+      )}
     </span>
   );
 }

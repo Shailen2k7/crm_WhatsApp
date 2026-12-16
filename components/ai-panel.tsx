@@ -235,11 +235,11 @@ export function AiChatPill({ conversationId, compact }: { conversationId: string
   return (
     <button
       type="button" disabled={busy} onClick={() => act(look.next)} title={look.title} aria-label={look.title}
-      style={{ display: 'inline-flex', alignItems: 'center', gap: 6, height: 32, padding: '0 12px 0 6px', borderRadius: 99, border: 0, background: look.bg, color: look.fg, fontSize: 11.5, fontWeight: 750, cursor: busy ? 'default' : 'pointer', flex: 'none', whiteSpace: 'nowrap', fontFamily: 'inherit', opacity: busy ? 0.6 : 1 }}
+      style={{ display: 'inline-flex', alignItems: 'center', gap: 6, height: 32, padding: compact ? '0 3px' : '0 12px 0 6px', borderRadius: 99, border: 0, background: look.bg, color: look.fg, fontSize: 11.5, fontWeight: 750, cursor: busy ? 'default' : 'pointer', flex: 'none', whiteSpace: 'nowrap', fontFamily: 'inherit', opacity: busy ? 0.6 : 1 }}
     >
       <AiBot size={26} awake={st.status === 'active'} />
-      <span>{look.text}</span>
-      {st.status === 'active' && <ThinkingDots />}
+      {!compact && <span>{look.text}</span>}
+      {!compact && st.status === 'active' && <ThinkingDots />}
     </button>
   );
 }

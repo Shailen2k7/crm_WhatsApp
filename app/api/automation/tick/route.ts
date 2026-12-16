@@ -28,6 +28,8 @@ import {
 } from '@/lib/automation/cold';
 import { loadColdRule, loadColdFacts } from '@/lib/automation/cold-data';
 import { planCommunity, COMMUNITY_KEY, COMMUNITY_MAX_ATTEMPTS, type CommunityJob } from '@/lib/automation/community';
+import { loadStates as loadAiStates } from '@/lib/ai/store';
+import { NO_CHASE_RE as AI_NO_CHASE_RE } from '@/lib/ai/engine';
 import { loadCommunityRule, loadCommunityPeople } from '@/lib/automation/community-data';
 import { planMeetingMessages, MEETING_MAX_ATTEMPTS, type MeetingJob } from '@/lib/automation/meetings';
 import { loadMeetingRules, loadMeetingFacts } from '@/lib/automation/meetings-data';
@@ -1168,6 +1170,23 @@ async function runCommunity(
       jobs = jobs.filter((j) => !held.includes(j));
     }
   }
+  // NEVER A CHEERFUL INVITE TO SOMEONE UNHAPPY (Shailen, 16 Dec 2026): it went to
+  // a parent calling us scammers, to "Get out! Not interested", and to someone who
+  // had just said nobody picked up. Skipped for good when the chat was handed to
+  // the team, the Assistant was switched off or told not to chase, or their recent
+  // messages complain, distrust us or say no.
+  if (jobs.length) {
+    const unhappy = await unhappyChats(admin, rule.ws, jobs.map((j) => j.conversationId));
+    const out_ = jobs.filter((j) => unhappy.has(j.conversationId));
+    if (out_.length && !dryRun) {
+      await admin.from('relay_automation_sent').upsert(
+        out_.map((j) => ({ workspace_id: rule.ws, automation_key: COMMUNITY_KEY, lead_id: j.leadId, phone_e164: j.phoneE164, method: 'skipped', detail: null, ok: false, error: `stopped — ${unhappy.get(j.conversationId)}`, attempts: COMMUNITY_MAX_ATTEMPTS })),
+        { onConflict: 'workspace_id,automation_key,phone_e164' },
+      );
+    }
+    for (const j of out_) skipped.push(`${j.name || j.phoneE164}: not invited — ${unhappy.get(j.conversationId)}`);
+    jobs = jobs.filter((j) => !unhappy.has(j.conversationId));
+  }
   if (rule.dailyCap > 0 && jobs.length) {
     const count = (sentTodayRes as { count: number | null }).count;
     const left = Math.max(0, rule.dailyCap - (count ?? 0));
@@ -1428,4 +1447,32 @@ async function runSoloPass(kind: 'chase' | 'nurture' | 'cold' | 'community' | 'm
     ctx.dispose();
     if (lockToken) await releaseTickLock(lockAdmin, lockToken, lockKey).catch(() => {});
   }
+}
+
+// ---------------------------------------------------------------------------
+// Chats where a cheerful message would be wrong: the Assistant handed it to the
+// team or was switched off there, or was told not to chase, or the person's
+// recent messages complain, distrust us, or say no.
+// ---------------------------------------------------------------------------
+const UNHAPPY_RE = /\b(scam|scammers?|fraud|fake|cheat(ing|ers?)?|complain(t|ts)?|police|cyber ?cell|consumer court|legal action|manipulat\w*|get out|stop (messag|spamm|send)\w*|don'?t (message|text|contact) me|leave me alone|waste of (my )?time|no ?one (picked|answered|joined)|nobody (picked|answered|joined)|disappointed|unprofessional|how (can|would|do) i (trust|believe)|can'?t trust|not trust|not (under|in|within) (my )?budget|no money|not enough (funds|money)|can'?t afford)\b/i;
+async function unhappyChats(admin: Admin, ws: string, convIds: string[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  if (!convIds.length) return out;
+  const [states, said] = await Promise.all([
+    loadAiStates(admin, ws, convIds),
+    admin.from('relay_messages').select('conversation_id, body').in('conversation_id', convIds).eq('direction', 'in')
+      .not('body', 'is', null).gte('created_at', new Date(Date.now() - 14 * 86_400_000).toISOString()).limit(2000),
+  ]);
+  for (const id of convIds) {
+    const st = states.get(id);
+    if (st?.status === 'hold') out.set(id, 'the chat is waiting for the team');
+    else if (st?.status === 'off') out.set(id, 'the assistant is switched off in this chat');
+    else if (st?.noChase) out.set(id, `said no (${(st.noChase.why || '').slice(0, 60)})`);
+  }
+  for (const m of (said.data || []) as { conversation_id: string; body: string }[]) {
+    if (out.has(m.conversation_id)) continue;
+    if (UNHAPPY_RE.test(m.body)) out.set(m.conversation_id, 'unhappy or distrustful in recent messages');
+    else if (AI_NO_CHASE_RE.test(m.body)) out.set(m.conversation_id, 'said not interested / not now');
+  }
+  return out;
 }
