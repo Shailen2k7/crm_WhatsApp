@@ -11,6 +11,7 @@ import { loadState, loadStates } from '@/lib/ai/store';
 import { loadAgents, loadRules, RULE, DAY, ms, istDay, short } from '@/lib/agents/common';
 import { AGENTS, AGENT_NAME, ASSIGNEE, type AgentId } from './names';
 import { agentQueuedToday, riyaAuto } from './riya';
+import { loadLearned } from '@/lib/ai/learned';
 
 const AUS_KEYS = ['new_lead_first_aus', 'aus_a2', 'aus_a3', 'aus_a4'];
 const ACTION_VERB: Record<string, string> = { ai_call: 'Call', reply_now: 'Reply to', qualify: 'Ask the quick questions:', nurture: 'Nurture', send_template: 'Send a template to', team: 'Needs you:' };
@@ -217,18 +218,19 @@ export async function buildBoard(admin: SupabaseClient, ws: string, now: number)
   // ---- tasks and what needs Shailen ----------------------------------------------------------
   const doneToday = channel.filter((m) => isToday(m.at) && m.from !== 'Oliver' && m.from !== 'Arthur').length;
   const doing = queued.length + (agents.lineup?.showup.length || 0) + (agents.nurture?.day === istDay(now) ? agents.nurture.queue.length : 0) + (idx.qualify?.day === istDay(now) ? idx.qualify.queue.length : 0);
-  const needs: { name: string; what: string; leadId: string | null; from: string; at: string; meetingId?: string }[] = [
+  const needs: { name: string; what: string; leadId: string | null; from: string; at: string; meetingId?: string; conv?: string; canReply?: boolean }[] = [
     ...agents.todo.slice().reverse().map((t) => ({ name: t.name, what: t.what, leadId: t.leadId, from: 'George', at: t.at, meetingId: t.meetingId })),
     ...holds.map(([conv, h]) => ({ name: h.name, what: short(h.reason, 160), leadId: convLead.get(conv) || null, from: 'James', at: h.at, conv })),
     ...forAgent('shailen').filter((d) => d.priority === 'high').slice(0, 15).map((d) => ({ name: d.name, what: short(d.reason, 160), leadId: d.leadId, from: 'Oliver', at: d.at })),
   ];
-  // Holds need their lead id for "open chat".
-  const holdConvs = holds.map(([c]) => c).filter((c) => !convLead.has(c));
+  // James's items: the lead (for "open chat") and whether WhatsApp still allows a typed reply (24-hour window).
+  const holdConvs = holds.map(([c]) => c);
   if (holdConvs.length) {
-    const { data } = await admin.from('relay_conversations').select('id, lead_id').in('id', holdConvs.slice(0, 150));
-    const m = new Map(((data || []) as { id: string; lead_id: string | null }[]).map((c) => [c.id, c.lead_id]));
-    for (const n of needs as (typeof needs[number] & { conv?: string })[]) if (n.conv && !n.leadId) n.leadId = m.get(n.conv) || null;
+    const { data } = await admin.from('relay_conversations').select('id, lead_id, last_inbound_at').in('id', holdConvs.slice(0, 150));
+    const m = new Map(((data || []) as { id: string; lead_id: string | null; last_inbound_at: string | null }[]).map((c) => [c.id, c]));
+    for (const n of needs) if (n.conv) { const c = m.get(n.conv); if (!n.leadId) n.leadId = c?.lead_id || null; n.canReply = !!c?.last_inbound_at && now - ms(c.last_inbound_at) < 23 * 3_600_000; }
   }
+  const learned = await loadLearned(admin, ws);
 
   return {
     at: new Date(now).toISOString(),
@@ -237,6 +239,7 @@ export async function buildBoard(admin: SupabaseClient, ws: string, now: number)
     channel: channel.slice(0, 70),
     tasks: { todo: planner.dueTotal, doing, done: doneToday },
     needs: needs.slice(0, 40),
+    learned: learned.slice().reverse(),
     riyaAuto: { ...riya, today: riyaToday },
   };
 }

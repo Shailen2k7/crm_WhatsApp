@@ -38,6 +38,7 @@ import {
   checkDecision, isAiMessage, isAustraliaChat, think as realThink, QUALIFY_TEMPLATES,
   type ChatContext, type ChatFile, type ChatMessage, type Checked, type LeadFacts, type Thinker,
 } from './brain';
+import { loadLearned, learnedBlock } from './learned';
 import { NOT_ELIGIBLE_MESSAGE, DOCTOR_ROUTE_MESSAGE, DENTIST_ROUTE_MESSAGE } from './playbook';
 import {
   loadConfig, loadIndex, loadState, loadStates, record, saveIndex, saveState,
@@ -141,6 +142,8 @@ export interface RunReport {
 interface Run {
   admin: Admin; durable: Admin; ctx: RunContext; deps: EngineDeps;
   ws: string; now: number; config: AiConfig; idx: AiIndex; aiUser: string | null; report: RunReport;
+  /** Shailen's taught answers, rendered once per run. */
+  learned?: string;
 }
 
 const ms = (iso: string | null | undefined) => (iso ? new Date(iso).getTime() : 0);
@@ -169,6 +172,7 @@ export async function runAssistant(opts: {
     admin, durable, ctx, ws, now, config, idx, report,
     deps: { ...realDeps, ...(opts.deps || {}) },
     aiUser: (adminRow?.user_id as string | undefined) ?? null,
+    learned: learnedBlock(await loadLearned(admin, ws).catch(() => [])),
   };
   if (!run.aiUser) return { ...report, skipped: 'no admin to send as' };
 
@@ -277,7 +281,7 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
     deps.freeSlots(admin, run.config.bookingSlug, conv.phone_e164, now),
     meetingsFor(admin, ws, { leadId: conv.lead_id, phoneE164: conv.phone_e164, email: lead?.email ?? null }),
   ]);
-  const chat: ChatContext = { now, phoneE164: conv.phone_e164, lead, state, messages, files, slots, meetings, australia };
+  const chat: ChatContext = { now, phoneE164: conv.phone_e164, lead, state, messages, files, slots, meetings, australia, learned: run.learned };
 
   const timeoutMs = Math.min(THINK_TIMEOUT_MS, AI_BUDGET.hardStopMs - 4_000 - run.ctx.elapsedMs());
   if (timeoutMs < 6_000) return;                       // not enough of this run left; the next one takes it

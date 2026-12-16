@@ -51,6 +51,8 @@ export interface ChatContext {
   meetings: MeetingLite[];
   /** From an Australia ad campaign: the playbook's Australia section, never a verdict. */
   australia?: boolean;
+  /** Shailen's answers to earlier hand-overs (lib/ai/learned.ts), already rendered. */
+  learned?: string;
 }
 
 /** The Meta form text of the Australia campaign ("Our professional fee for Australian PR is …"). */
@@ -247,7 +249,11 @@ export const think: Thinker = async (ctx, opts) => {
       output_config: { effort: 'low', format: { type: 'json_schema', schema: DECISION_SCHEMA as unknown as Record<string, unknown> } },
       // The playbook is the same for every chat. Cached for an hour, because
       // chats come in with gaps longer than the default five minutes.
-      system: [{ type: 'text', text: PLAYBOOK, cache_control: { type: 'ephemeral', ttl: '1h' } }],
+      // Shailen's taught answers follow it, cached as well (they change only when he teaches something).
+      system: [
+        { type: 'text', text: PLAYBOOK, cache_control: { type: 'ephemeral', ttl: '1h' } },
+        ...(ctx.learned ? [{ type: 'text' as const, text: ctx.learned, cache_control: { type: 'ephemeral' as const, ttl: '1h' as const } }] : []),
+      ],
       messages: [{ role: 'user', content: buildPrompt(ctx) }],
     }, { signal: opts.signal });
 

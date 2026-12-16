@@ -16,12 +16,14 @@ import { PlannerPanel } from './planner-panel';
 interface Line { at: string; text: string; leadId?: string | null }
 interface Agent { id: string; name: string; role: string; does: string; on: boolean; now: string; stat: string; done: Line[]; next: Line[]; note?: string }
 interface Msg { at: string; from: string; to?: string; text: string; leadId?: string | null }
+interface Need { name: string; what: string; leadId: string | null; from: string; at: string; meetingId?: string; conv?: string; canReply?: boolean }
 interface Board {
   isAdmin: boolean; at: string;
   score: { bookedToday: number; bookedWeek: number; heldToday: number; heldWeek: number; noShowWeek: number; showUp: number | null; wonWeek: number; wonValue: string | null };
   agents: Agent[]; channel: Msg[];
   tasks: { todo: number; doing: number; done: number };
-  needs: { name: string; what: string; leadId: string | null; from: string; at: string; meetingId?: string }[];
+  needs: Need[];
+  learned: { id: string; at: string; name: string; situation: string; answer: string }[];
   riyaAuto: { enabled: boolean; cap: number; exists: boolean; today: number };
 }
 
@@ -217,18 +219,11 @@ export function TeamPanel({ isMobile, onOpenChat }: { isMobile: boolean; onOpenC
             <section style={{ background: 'var(--amber-bg)', border: '1px solid var(--amber)', borderRadius: 14, padding: 14 }}>
               <div style={{ fontSize: 13.5, fontWeight: 780, color: 'var(--amber)', marginBottom: 6 }}>Needs Shailen · {num(b.needs.length)}</div>
               {b.needs.length === 0 ? <div style={{ fontSize: 12.5, color: 'var(--ink-2)' }}>Nothing is waiting for you.</div> : (
-                <div style={{ display: 'grid', maxHeight: 330, overflowY: 'auto' }}>
-                  {b.needs.map((n, i) => (
-                    <div key={i} style={{ display: 'flex', gap: 8, alignItems: 'flex-start', padding: '7px 0', borderTop: i ? '1px solid rgba(128,128,128,.25)' : 0 }}>
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 720, color: 'var(--ink)' }}>{n.name} <span style={{ fontSize: 10.5, fontWeight: 700, color: 'var(--muted)' }}>· from {n.from}</span></div>
-                        <div style={{ fontSize: 12, color: 'var(--ink-2)', lineHeight: 1.4 }}>{n.what}</div>
-                      </div>
-                      {n.leadId && <button type="button" title="Open chat" onClick={() => onOpenChat(n.leadId!)} style={{ border: 0, background: 'transparent', color: 'var(--amber)', cursor: 'pointer', padding: 2, flex: 'none' }}><MessageSquare size={14} /></button>}
-                    </div>
-                  ))}
+                <div style={{ display: 'grid', maxHeight: 520, overflowY: 'auto' }}>
+                  {b.needs.map((n, i) => <NeedRow key={`${n.conv || n.leadId}-${i}`} n={n} first={i === 0} isAdmin={b.isAdmin} onOpenChat={onOpenChat} onDone={load} />)}
                 </div>
               )}
+              {b.learned.length > 0 && <Learned list={b.learned} isAdmin={b.isAdmin} onChange={load} />}
             </section>
           </div>
         </div>
@@ -277,5 +272,91 @@ export function OwnerTag({ conversationId, compact }: { conversationId: string |
         </span>
       )}
     </span>
+  );
+}
+
+/**
+ * One item on "Needs Shailen". Items James handed over get "Answer and teach":
+ * the answer can go to the customer (while WhatsApp still allows a typed reply),
+ * it becomes a lesson James reads on every chat, and the chat goes back to him.
+ */
+function NeedRow({ n, first, isAdmin, onOpenChat, onDone }: { n: Need; first: boolean; isAdmin: boolean; onOpenChat: (key: string) => void; onDone: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [text, setText] = useState('');
+  const [send, setSend] = useState(!!n.canReply);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+  const fname = n.name.split(' ')[0];
+  const teach = async () => {
+    if (text.trim().length < 2) { setMsg({ tone: 'error', text: 'Write your answer first.' }); return; }
+    setBusy(true); setMsg(null);
+    const r = await api<{ sent: string; sendError: string | null }>('/api/team/overview', { method: 'POST', body: JSON.stringify({ action: 'teach', conversationId: n.conv, answer: text.trim(), send: send && n.canReply }) });
+    setBusy(false);
+    if (!r.ok) { setMsg({ tone: 'error', text: r.error || 'That did not save.' }); return; }
+    setMsg({ tone: r.sendError ? 'error' : 'ok', text: r.sent === 'sent' ? `Sent to ${fname}. James has learned it.` : r.sendError ? `Not sent (${r.sendError}), but James has learned it.` : 'James has learned it. Nothing was sent.' });
+    setTimeout(onDone, 1400);
+  };
+  return (
+    <div style={{ padding: '8px 0', borderTop: first ? 0 : '1px solid rgba(128,128,128,.25)' }}>
+      <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ fontSize: 12.5, fontWeight: 720, color: 'var(--ink)' }}>{n.name} <span style={{ fontSize: 10.5, fontWeight: 700, color: 'var(--muted)' }}>· from {n.from}</span></div>
+          <div style={{ fontSize: 12, color: 'var(--ink-2)', lineHeight: 1.4 }}>{n.what}</div>
+        </div>
+        {n.leadId && <button type="button" title="Open chat" onClick={() => onOpenChat(n.leadId!)} style={{ border: 0, background: 'transparent', color: 'var(--amber)', cursor: 'pointer', padding: 2, flex: 'none' }}><MessageSquare size={14} /></button>}
+      </div>
+      {n.conv && isAdmin && !open && (
+        <button type="button" onClick={() => setOpen(true)} style={{ marginTop: 6, border: '1px solid var(--amber)', background: 'transparent', color: 'var(--amber)', borderRadius: 99, fontSize: 11.5, fontWeight: 750, padding: '4px 11px', cursor: 'pointer', fontFamily: 'inherit' }}>Answer and teach</button>
+      )}
+      {open && (
+        <div style={{ marginTop: 8, display: 'grid', gap: 7 }}>
+          <textarea value={text} onChange={(e) => { setText(e.target.value); setMsg(null); }} rows={3} autoFocus
+            placeholder={`How should we answer ${fname}? James will answer cases like this the same way from now on.`}
+            style={{ width: '100%', boxSizing: 'border-box', resize: 'vertical', fontFamily: 'inherit', fontSize: 12.5, lineHeight: 1.45, padding: '8px 10px', borderRadius: 10, border: '1px solid var(--line)', background: 'var(--surface)', color: 'var(--ink)' }} />
+          {n.canReply ? (
+            <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, color: 'var(--ink-2)', cursor: 'pointer' }}>
+              <input type="checkbox" checked={send} onChange={(e) => setSend(e.target.checked)} /> Also send this to {fname} on WhatsApp now
+            </label>
+          ) : (
+            <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>{fname} last wrote over a day ago, so WhatsApp only allows templates now. This teaches James; nothing is sent.</div>
+          )}
+          {msg && <div style={{ fontSize: 12, fontWeight: 650, color: msg.tone === 'ok' ? 'var(--green)' : 'var(--red)' }}>{msg.text}</div>}
+          <div style={{ display: 'flex', gap: 6 }}>
+            <Btn small kind="primary" busy={busy} onClick={teach}>{send && n.canReply ? 'Send and teach' : 'Teach James'}</Btn>
+            <Btn small kind="ghost" onClick={() => { setOpen(false); setMsg(null); }}>Cancel</Btn>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** What James has been taught, newest first; each can be removed. */
+function Learned({ list, isAdmin, onChange }: { list: Board['learned']; isAdmin: boolean; onChange: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const forget = async (id: string) => {
+    setBusy(id);
+    await api('/api/team/overview', { method: 'POST', body: JSON.stringify({ action: 'forget', id }) });
+    setBusy(null); onChange();
+  };
+  return (
+    <div style={{ marginTop: 10, paddingTop: 9, borderTop: '1px solid rgba(128,128,128,.25)' }}>
+      <button type="button" onClick={() => setOpen((v) => !v)} style={{ border: 0, background: 'transparent', padding: 0, cursor: 'pointer', fontFamily: 'inherit', fontSize: 12, fontWeight: 750, color: 'var(--ink-2)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+        <ChevronDown size={13} style={{ transform: open ? 'rotate(180deg)' : 'none', transition: 'transform .15s' }} /> What James has learned from you · {num(list.length)}
+      </button>
+      {open && (
+        <div style={{ display: 'grid', gap: 8, marginTop: 8 }}>
+          {list.map((l) => (
+            <div key={l.id} style={{ background: 'var(--surface)', borderRadius: 10, padding: '8px 10px', fontSize: 12, lineHeight: 1.45 }}>
+              <div style={{ color: 'var(--muted)' }}>{fmtWhen(l.at)} · from {l.name}'s chat</div>
+              <div style={{ color: 'var(--ink-2)' }}><b style={{ color: 'var(--ink)' }}>When:</b> {l.situation}</div>
+              <div style={{ color: 'var(--ink-2)' }}><b style={{ color: 'var(--ink)' }}>Your answer:</b> {l.answer}</div>
+              {isAdmin && <div style={{ marginTop: 4 }}><Btn small kind="ghost" busy={busy === l.id} onClick={() => forget(l.id)}>Remove</Btn></div>}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
