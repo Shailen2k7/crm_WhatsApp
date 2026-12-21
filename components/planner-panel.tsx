@@ -26,17 +26,17 @@ interface Overview {
 }
 
 const ACTION_LABEL: Record<string, string> = {
-  send_template: 'Send template', qualify: 'Quick questions', ai_call: 'AI call', reply_now: 'Reply now',
+  send_template: 'Send template', chase: 'Call-booking chase', qualify: 'Quick questions', ai_call: 'AI call', reply_now: 'Reply now',
   team: 'Team / Shailen', nurture: 'Nurture', wait: 'Wait', stop: 'Stop',
 };
 const ACTION_TONE: Record<string, [string, string]> = {
   reply_now: ['var(--amber-bg)', 'var(--amber)'], team: ['var(--amber-bg)', 'var(--amber)'],
-  ai_call: ['var(--green-bg)', 'var(--green)'], send_template: ['var(--teal-bg)', 'var(--teal-ink)'],
+  ai_call: ['var(--green-bg)', 'var(--green)'], chase: ['var(--green-bg)', 'var(--green)'], send_template: ['var(--teal-bg)', 'var(--teal-ink)'],
   qualify: ['var(--teal-bg)', 'var(--teal-ink)'], nurture: ['var(--surface-3)', 'var(--ink-2)'],
   wait: ['var(--surface-3)', 'var(--muted)'], stop: ['var(--surface-3)', 'var(--muted)'],
 };
 const PRIORITY_DOT: Record<string, string> = { high: 'var(--red)', medium: 'var(--amber)', low: 'var(--line)' };
-const FILTERS = ['all', 'high', 'reply_now', 'team', 'ai_call', 'send_template', 'qualify', 'nurture', 'wait', 'stop'];
+const FILTERS = ['all', 'high', 'reply_now', 'team', 'ai_call', 'chase', 'send_template', 'qualify', 'nurture', 'wait', 'stop'];
 
 const when = (d: Decision) => (d.inDays === 0 ? 'now' : `in ${d.inDays} day${d.inDays === 1 ? '' : 's'}`);
 

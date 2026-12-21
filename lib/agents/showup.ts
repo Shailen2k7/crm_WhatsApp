@@ -31,6 +31,8 @@ import type { RunContext } from '@/lib/automation/run-context';
 
 const NOSHOW_TEMPLATES = ['cbre', 'cr1'] as const;
 const AFTERCALL_TEMPLATES = ['gf1', 'gf2', 'gf3'] as const;
+/** Australia calls (21 Dec 2026): the same three steps in Australia words; nothing goes until these are approved and synced. */
+const AUS_AFTERCALL_TEMPLATES = ['gfaus1', 'gfaus2', 'gfaus3'] as const;
 const NOSHOW_LOOKBACK = 7 * DAY;
 const AFTERCALL_LOOKBACK = 30 * DAY;
 /** gf1 after the chat has been quiet this long, then the gaps between steps. */
@@ -96,7 +98,7 @@ export async function runShowup(opts: {
       .in('conversation_id', part).eq('direction', 'out').not('sent_by', 'is', null).eq('is_internal', false).neq('status', 'failed').gte('created_at', oldest).limit(3000)
       .then((r) => { msgs.push(...((r.data || []) as Msg[])); }),
     admin.from('relay_messages').select('conversation_id, direction, template_name, sent_by, created_at')
-      .in('conversation_id', part).in('template_name', [...AFTERCALL_TEMPLATES]).neq('status', 'failed').gte('created_at', oldest).limit(3000)
+      .in('conversation_id', part).in('template_name', [...AFTERCALL_TEMPLATES, ...AUS_AFTERCALL_TEMPLATES]).neq('status', 'failed').gte('created_at', oldest).limit(3000)
       .then((r) => { msgs.push(...((r.data || []) as Msg[])); }),
   ]));
   const msgsOf = new Map<string, Msg[]>();
@@ -148,7 +150,8 @@ export async function runShowup(opts: {
     }
 
     // completed call
-    if ((lead.tags || []).includes('australia') || /ifv|innovator/i.test(lead.visa_type || '')) continue;   // gf1–gf3 are about the GTV
+    if (/ifv|innovator/i.test(lead.visa_type || '')) continue;                 // gf1–gf3 are about the GTV
+    const steps: readonly string[] = (lead.tags || []).includes('australia') ? AUS_AFTERCALL_TEMPLATES : AFTERCALL_TEMPLATES;
     const read = store.notes[m.id];
     if (read?.kind === 'stop') continue;
     if (!read && (m.notes || '').trim()) continue;                             // notes not read yet: next run
@@ -164,15 +167,15 @@ export async function runShowup(opts: {
     // The clock: from when the chat last went quiet from our side, never earlier than the call.
     const quietFrom = Math.max(ms(m.completed_at || m.starts_at), lastOut, lastIn);
     let prev = quietFrom + (read?.kind === 'callback' ? CALLBACK_EXTRA : 0);
-    for (let i = 0; i < AFTERCALL_TEMPLATES.length; i++) {
+    for (let i = 0; i < steps.length; i++) {
       const key = `${RULE.afterCall}${i + 1}:${m.id}`;
       const h = histOf(key);
-      const tpl = AFTERCALL_TEMPLATES[i];
+      const tpl = steps[i];
       const manual = chat.find((x) => x.template_name === tpl && ms(x.created_at) > callMs);  // the team already sent it by hand
       if (h?.ok || manual) {
         prev = Math.max(prev, ms(h?.sent_at) || ms(manual?.created_at));
         // All three follow-ups went unanswered: ask Riya to phone them.
-        if (i === AFTERCALL_TEMPLATES.length - 1 && now - prev >= 5 * DAY && conv.phone_e164.startsWith('+91') && !(store.asks || []).some((a) => a.leadId === lead.id)) {
+        if (i === steps.length - 1 && now - prev >= 5 * DAY && conv.phone_e164.startsWith('+91') && !(store.asks || []).some((a) => a.leadId === lead.id)) {
           (store.asks ??= []).push({ leadId: lead.id, conv: conv.id, name, why: `Call held ${ago(m.starts_at, now)}, silent through all three follow-ups. Please phone to reopen it.`, at: new Date(now).toISOString() });
         }
         continue;
@@ -189,7 +192,7 @@ export async function runShowup(opts: {
   // 5. Send, inside hours and limits, each one re-checked at the last moment.
   const hour = istHour(now);
   if (hour < 10 || hour >= 19) return out;
-  const { data: tpls } = await admin.from('relay_templates').select('name').eq('workspace_id', ws).in('name', [...NOSHOW_TEMPLATES, ...AFTERCALL_TEMPLATES]);
+  const { data: tpls } = await admin.from('relay_templates').select('name').eq('workspace_id', ws).in('name', [...NOSHOW_TEMPLATES, ...AFTERCALL_TEMPLATES, ...AUS_AFTERCALL_TEMPLATES]);
   const ready = new Set(((tpls || []) as { name: string }[]).map((t) => t.name));
   const left = {
     noshow: noShow?.enabled ? Math.max(0, noShow.cap - await sentToday(admin, ws, RULE.noShow, now)) : 0,

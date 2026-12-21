@@ -11,6 +11,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { AI_MODEL } from '@/lib/ai/brain';
 import { NO_CHASE_RE } from '@/lib/ai/engine';
 import { loadState } from '@/lib/ai/store';
+import { agentNote } from '@/lib/team/notes';
 import { ecosystemStatesByConv, heldByEcosystem } from '@/lib/automation/ecosystem';
 import { sendTemplateToLead } from '@/lib/send-template';
 import type { RunContext } from '@/lib/automation/run-context';
@@ -24,9 +25,9 @@ export const AGENTS_LOCK_KEY = 'agents_lock';
 export const CROSS_ENGINE_GAP_MS = 20 * HOUR;
 export const CLOSED_STAGES = new Set(['won', 'invoice_sent', 'junk', 'lost']);
 
-export const RULE = { noShow: 'agent_noshow', afterCall: 'agent_aftercall', nurture: 'agent_nurture', screener: 'agent_screener' } as const;
+export const RULE = { noShow: 'agent_noshow', afterCall: 'agent_aftercall', nurture: 'agent_nurture', screener: 'agent_screener', oliver: 'agent_oliver', australia: 'agent_australia', ausEmail: 'aus_email', metaEmail: 'meta_block_email' } as const;
 export type AgentRuleKey = (typeof RULE)[keyof typeof RULE];
-export const AGENT_RULE_KEYS: AgentRuleKey[] = [RULE.noShow, RULE.afterCall, RULE.nurture, RULE.screener];
+export const AGENT_RULE_KEYS: AgentRuleKey[] = [RULE.noShow, RULE.afterCall, RULE.nurture, RULE.screener, RULE.oliver, RULE.australia, RULE.ausEmail, RULE.metaEmail];
 
 export const ms = (iso: string | null | undefined) => (iso ? new Date(iso).getTime() : 0);
 export const istDay = (now: number) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(now));
@@ -41,7 +42,7 @@ export const ago = (iso: string | null | undefined, now: number) => {
 // ---- the store ------------------------------------------------------------------
 export interface AgentActivity { at: string; agent: 'showup' | 'aftercall' | 'nurture' | 'coach' | 'screener'; name: string; conv: string | null; leadId: string | null; note: string }
 export interface NoteRead { kind: 'follow_up' | 'callback' | 'stop'; todo: string; why: string; at: string }
-export interface TodoItem { leadId: string; conv: string | null; name: string; what: string; due: string | null; meetingId: string; at: string; by?: 'charlotte' }
+export interface TodoItem { leadId: string; conv: string | null; name: string; what: string; due: string | null; meetingId: string; at: string; by?: 'charlotte' | 'oliver' }
 export interface NurtureItem { leadId: string; conv: string; phone: string; name: string; template: string; reason: string }
 export interface CoachReport {
   at: string; day: string;
@@ -75,6 +76,10 @@ export interface AgentsStore {
   screen?: Record<string, import('./screener').ScreenEntry>;
   /** Charlotte's last run, for the Team page. */
   screenRun?: { at: string; shadow: boolean; checked: number; skipped: string[] };
+  /** Oliver's steps carried out (or, in trial mode, what he would do): lib/planner/act.ts. */
+  oliver?: import('@/lib/planner/act').OliverStore;
+  /** Lucy's Australia journey after James's check (lib/aus/journey.ts). */
+  aus?: import('@/lib/aus/journey').AusStore;
 }
 const emptyStore = (): AgentsStore => ({ notes: {}, todo: [], coach: [], activity: [] });
 
@@ -96,6 +101,8 @@ export async function saveAgents(admin: Admin, ws: string, s: AgentsStore): Prom
     { onConflict: 'workspace_id,key' },
   );
   if (error) throw new Error(`agents save: ${error.message}`);
+  const q = pendingNotes.get(s);
+  if (q?.length) { pendingNotes.delete(s); for (const n of q) await agentNote(admin, ws, n.leadId, n.agent, n.text, n.at); }
 }
 
 // ---- the rules (one relay_automations row per agent) ------------------------------
@@ -152,6 +159,7 @@ export async function blockedReason(admin: Admin, ws: string, p: Person, now: nu
 export async function claimAndSend(
   admin: Admin, durable: Admin, ctx: RunContext, ws: string,
   p: Person & { visaType?: string | null }, key: string, template: string, meetingId: string | null,
+  opts: { headerPath?: string } = {},
 ): Promise<{ sent: boolean; error?: string }> {
   if (!ctx.takeSend()) return { sent: false, error: 'run budget' };
   const { data: claim, error: claimErr } = await durable.from('relay_automation_sent')
@@ -161,6 +169,7 @@ export async function claimAndSend(
   const r = await sendTemplateToLead(admin, {
     workspaceId: ws, conversationId: p.conv, phoneE164: p.phone, templateName: template, language: 'en',
     lead: { full_name: p.name, visa_type: p.visaType ?? null },
+    ...(opts.headerPath ? { headerPath: opts.headerPath } : {}),
   }, ctx);
   await durable.from('relay_automation_sent').update({
     ok: r.ok, error: r.ok ? null : r.timedOut ? 'delivery unknown (timeout)' : (r.error || 'send failed').slice(0, 300),
@@ -196,4 +205,11 @@ export async function askClaude<T>(store: AgentsStore, now: number, opts: {
 
 export function log(store: AgentsStore, a: Omit<AgentActivity, 'at'>, now: number) {
   store.activity.push({ ...a, at: new Date(now).toISOString() });
+  // The same line goes on the lead in the CRM when the store is saved (21 Dec 2026).
+  const who = NOTE_AGENT[a.agent];
+  if (who && a.leadId) { const q = pendingNotes.get(store) ?? []; q.push({ leadId: a.leadId, agent: who, text: a.note, at: now }); pendingNotes.set(store, q); }
 }
+/** Which teammate signs the CRM note for each kind of activity (the coach writes none). */
+const NOTE_AGENT: Partial<Record<AgentActivity['agent'], string>> = { showup: 'George', aftercall: 'George', nurture: 'Emily', screener: 'Charlotte' };
+/** Notes waiting for saveAgents; kept off the stored JSON on purpose. */
+const pendingNotes = new WeakMap<AgentsStore, { leadId: string; agent: string; text: string; at: number }[]>();

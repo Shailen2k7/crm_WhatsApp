@@ -11,6 +11,7 @@ import { ALLOWED_LINK_HOSTS, PLAYBOOK } from './playbook';
 import type { MeetingLite, SlotList } from './booking';
 import { describeSlot, matchSlot } from './booking';
 import type { AiState } from './store';
+import { AUS_ROUTE_LABEL, isAusRoute, type AusRoute } from '@/lib/aus/facts';
 
 export const AI_MODEL = 'claude-opus-5-5';
 
@@ -90,6 +91,8 @@ export interface Decision {
   /** Something a person must do, sent to Shailen's phone while the assistant still replies (14 Dec 2026). */
   alert?: string;
   note: string;
+  /** Australia leads only (21 Dec 2026): James's route assessment, the guide image to send, and why. */
+  aus?: { route: AusRoute | 'none'; guide: 'none' | '189_190' | '190' | '858'; reason: string };
 }
 
 const DECISION_SCHEMA = {
@@ -108,6 +111,26 @@ const DECISION_SCHEMA = {
     note: { type: 'string' },
   },
 } as const;
+
+/** The same answer plus three Australia fields: used only when the chat is an Australia lead, so GTV and IFV chats are untouched. */
+const AUS_DECISION_SCHEMA = {
+  ...DECISION_SCHEMA,
+  required: [...DECISION_SCHEMA.required, 'aus_route', 'aus_guide', 'aus_reason'],
+  properties: {
+    ...DECISION_SCHEMA.properties,
+    aus_route: { type: 'string', enum: ['none', '189_190', '190', '858', 'gap', 'not_fit'] },
+    aus_guide: { type: 'string', enum: ['none', '189_190', '190', '858'] },
+    aus_reason: { type: 'string' },
+  },
+};
+
+/** The three Australia fields of an answer, cleaned. */
+function ausOf(raw: unknown): NonNullable<Decision['aus']> {
+  const o = (raw || {}) as Record<string, unknown>;
+  const route = isAusRoute(o.aus_route) ? o.aus_route : 'none';
+  const guide = ['189_190', '190', '858'].includes(String(o.aus_guide)) ? (o.aus_guide as '189_190' | '190' | '858') : 'none';
+  return { route, guide, reason: typeof o.aus_reason === 'string' ? o.aus_reason.trim().slice(0, 300) : '' };
+}
 
 const IST = 'Asia/Kolkata';
 const stamp = (iso: string) => new Intl.DateTimeFormat('en-GB', {
@@ -174,7 +197,7 @@ export function buildPrompt(ctx: ChatContext): Anthropic.Beta.BetaContentBlockPa
     `Now: ${stamp(new Date(ctx.now).toISOString())} IST, ${new Intl.DateTimeFormat('en-GB', { timeZone: IST, weekday: 'long' }).format(new Date(ctx.now))}.`,
     `Customer: ${lead?.full_name?.trim() || 'name not known'} (WhatsApp ${ctx.phoneE164.slice(0, 4)}…).`,
     ctx.australia
-      ? 'Australia lead: YES. They came from Migrizo\'s Australian PR ad campaign: follow "# Australia leads" in your instructions, never a verdict.'
+      ? `Australia lead: YES. They came from Migrizo's Australian PR ad campaign: follow "# Australia leads" in your instructions, never a verdict. Your route so far: ${ctx.state.ausRoute ? `${ctx.state.ausRoute} (${AUS_ROUTE_LABEL[ctx.state.ausRoute]})` : 'not set yet'}. Guide images already sent: ${(ctx.state.ausGuides || []).join(', ') || 'none'}.`
       : '',
     lead ? `In the CRM: stage "${lead.stage || 'none'}", interested in ${ctx.australia ? 'Australian PR' : /ifv|innovator/i.test(lead.visa_type || '') ? 'the Innovator Founder Visa' : 'the Global Talent Visa'}, source ${lead.source || 'unknown'}.` : 'Not in the CRM yet.',
     `Email on file: ${lead?.email || emailInChat || ''}`,
@@ -251,7 +274,7 @@ export const think: Thinker = async (ctx, opts) => {
       // If a safety filter declines the request, the API re-runs it on its fallback model in the same call.
       betas: ['server-side-fallback-2026-07-01'],
       fallbacks: 'default',
-      output_config: { effort: 'low', format: { type: 'json_schema', schema: DECISION_SCHEMA as unknown as Record<string, unknown> } },
+      output_config: { effort: 'low', format: { type: 'json_schema', schema: (ctx.australia ? AUS_DECISION_SCHEMA : DECISION_SCHEMA) as unknown as Record<string, unknown> } },
       // The playbook is the same for every chat. Cached for an hour, because
       // chats come in with gaps longer than the default five minutes.
       // Shailen's taught answers follow it, cached as well (they change only when he teaches something).
@@ -281,6 +304,7 @@ export const think: Thinker = async (ctx, opts) => {
         handoff_reason: typeof d.handoff_reason === 'string' ? d.handoff_reason : '',
         alert: typeof d.alert === 'string' ? d.alert : '',
         note: typeof d.note === 'string' ? d.note : '',
+        ...(ctx.australia ? { aus: ausOf(parsed) } : {}),
       },
       usage: {
         input: res.usage.input_tokens, output: res.usage.output_tokens,

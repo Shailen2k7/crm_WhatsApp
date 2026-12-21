@@ -9,12 +9,15 @@ import { loadConfig, loadIndex } from '@/lib/ai/store';
 import { loadSummary, loadDecisions } from '@/lib/planner/planner';
 import { loadState, loadStates } from '@/lib/ai/store';
 import { loadAgents, loadRules, RULE, DAY, ms, istDay, short } from '@/lib/agents/common';
+import { hasProfile } from '@/lib/planner/planner';
 import { AGENTS, AGENT_NAME, ASSIGNEE, type AgentId } from './names';
 import { agentQueuedToday, riyaAuto } from './riya';
 import { loadLearned } from '@/lib/ai/learned';
 
 const AUS_KEYS = ['new_lead_first_aus', 'aus_a2', 'aus_a3', 'aus_a4'];
-const ACTION_VERB: Record<string, string> = { ai_call: 'Call', reply_now: 'Reply to', qualify: 'Ask the quick questions:', nurture: 'Nurture', send_template: 'Send a template to', team: 'Needs you:' };
+const ACTION_VERB: Record<string, string> = { ai_call: 'Call', reply_now: 'Reply to', chase: 'Book a call with', qualify: 'Ask the quick questions:', nurture: 'Nurture', send_template: 'Send a template to', team: 'Needs you:' };
+/** Oliver's revenue groups, as shown on the Team page. */
+const GROUP_LABEL: Record<string, string> = { A_eligible: 'Eligible, no call yet', B_after_call: 'After the call, deciding', C_no_cv: 'Good field, no CV yet', D_missed: 'Missed their call' };
 const OUTCOME: Record<string, string> = { booked: 'call booked', callback_requested: 'asked for a callback', not_interested: 'not interested', no_conversation: 'could not talk', no_answer: 'no answer', other: 'spoke, no booking' };
 const fmtSlot = (iso: string) => new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', weekday: 'short', hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(iso));
 const first = (n: string | null | undefined) => (n || 'Lead').trim().split(/\s+/).slice(0, 2).join(' ');
@@ -28,7 +31,7 @@ export async function buildBoard(admin: SupabaseClient, ws: string, now: number)
   const weekAgo = new Date(now - 7 * DAY).toISOString();
   const isToday = (iso: string | null | undefined) => ms(iso) >= midnightMs;
 
-  const [planner, agents, idx, aiCfg, rules, riya, riyaToday, ruleRows, callCfg, callsToday, callsQueued, meetWeek, upcoming, won, sentToday, ausActive] = await Promise.all([
+  const [planner, agents, idx, aiCfg, rules, riya, riyaToday, ruleRows, callCfg, callsToday, callsQueued, meetWeek, upcoming, won, sentToday, ausActive, ahead] = await Promise.all([
     loadSummary(admin, ws), loadAgents(admin, ws), loadIndex(admin, ws), loadConfig(admin, ws), loadRules(admin, ws),
     riyaAuto(admin, ws), agentQueuedToday(admin, ws, now),
     admin.from('relay_automations').select('key, enabled').eq('workspace_id', ws).in('key', ['qualifier', ...AUS_KEYS]),
@@ -45,6 +48,9 @@ export async function buildBoard(admin: SupabaseClient, ws: string, now: number)
       .in('automation_key', ['qualifier', ...AUS_KEYS]).gte('sent_at', midnight).order('sent_at', { ascending: false }).limit(300),
     admin.from('relay_automation_sent').select('id', { count: 'exact', head: true }).eq('workspace_id', ws).eq('ok', true)
       .eq('automation_key', 'new_lead_first_aus').gte('sent_at', new Date(now - 8 * DAY).toISOString()),
+    // The calls in the next 7 days, and whether each one is with someone whose profile we have seen.
+    admin.from('meetings').select('lead_id, leads(eligibility, eligibility_source, profile_received, cv_path, last_note_author_id)').eq('workspace_id', ws).eq('status', 'upcoming')
+      .gte('starts_at', new Date(now).toISOString()).lte('starts_at', new Date(now + 7 * DAY).toISOString()).limit(300),
   ]);
 
   const on = new Map(((ruleRows.data || []) as { key: string; enabled: boolean }[]).map((r) => [r.key, r.enabled]));
@@ -80,8 +86,11 @@ export async function buildBoard(admin: SupabaseClient, ws: string, now: number)
   const byCur = new Map<string, number>();
   for (const w of wonRows) byCur.set(w.currency || 'INR', (byCur.get(w.currency || 'INR') || 0) + (Number(w.amount_total) || Number(w.amount_paid) || 0));
   const money = [...byCur.entries()].filter(([, v]) => v > 0).map(([c, v]) => { try { return new Intl.NumberFormat(c === 'INR' ? 'en-IN' : 'en-GB', { style: 'currency', currency: c, notation: 'compact', maximumFractionDigits: 1 }).format(v); } catch { return `${c} ${Math.round(v)}`; } }).join(' + ');
+  type Ahead = { lead_id: string | null; leads: { eligibility: string | null; eligibility_source: string | null; profile_received: boolean | null; cv_path: string | null; last_note_author_id: string | null } | null };
+  const aheadRows = (ahead.data || []) as unknown as Ahead[];
+  const aheadGood = aheadRows.filter((r) => r.leads && (hasProfile(r.leads) || !!r.leads.last_note_author_id) && r.leads.eligibility !== 'not_eligible').length;
   const score = {
-    bookedToday, bookedWeek, heldToday, heldWeek, noShowWeek,
+    bookedToday, bookedWeek, heldToday, heldWeek, noShowWeek, aheadWeek: aheadRows.length, aheadGood,
     showUp: heldWeek + noShowWeek ? Math.round((100 * heldWeek) / (heldWeek + noShowWeek)) : null,
     wonWeek: wonRows.length, wonValue: money || null,
   };
@@ -92,16 +101,25 @@ export async function buildBoard(admin: SupabaseClient, ws: string, now: number)
   const forAgent = (a: AgentId | 'shailen') => actionsOf(a).flatMap((k) => planner.top[k] || []);
   const dueFor = (a: AgentId | 'shailen') => actionsOf(a).reduce((n, k) => n + (planner.due[k] || 0), 0);
   const lastRun = planner.lastRun;
+  const oli = agents.oliver;
+  const oliverOn = !!rules.get(RULE.oliver)?.enabled;
+  const oliToday = (oli?.log || []).filter((x) => isToday(x.at));
+  const groups = planner.groups || {};
   const queuedLeadIds = new Set(queued.map((q) => q.lead_id));
   const calledLeadIds = new Set(calls.map((c) => c.lead_id));
 
   // ---- the team channel -------------------------------------------------------------------
   const channel: Msg[] = [];
   for (const h of agents.handoffs || []) if (ms(h.at) >= now - 2 * DAY) channel.push({ at: h.at, from: AGENT_NAME[h.from as AgentId] || h.from, to: AGENT_NAME[h.to as AgentId] || h.to, text: `Call ${first(h.name)}. ${short(h.why, 140)}`, leadId: h.leadId });
-  for (const d of planner.channel.filter((x) => ASSIGNEE[x.action] && isToday(x.at))) {
+  // Lucy's Australia journey after James's check (lib/aus/journey.ts).
+  for (const x of (agents.aus?.log || []).filter((y) => isToday(y.at))) channel.push({ at: x.at, from: 'Lucy', text: x.text, leadId: x.leadId });
+  // Oliver's steps that were carried out (or, in trial mode, would have been).
+  for (const x of oliToday) channel.push({ at: x.at, from: 'Oliver', to: x.to === 'Oliver' ? undefined : x.to, text: x.text, leadId: x.leadId });
+  for (const d of planner.channel.filter((x) => ASSIGNEE[x.action] && isToday(x.at) && (x.action === 'team' || !oliToday.some((o) => o.leadId === x.leadId)))) {
     const to = ASSIGNEE[d.action]!;
     if (to === 'riya' && (agents.handoffs || []).some((h) => h.leadId === d.leadId && h.at >= d.at)) continue;   // shown as the real hand-over above
-    channel.push({ at: d.at, from: 'Oliver', to: to === 'shailen' ? 'Shailen' : AGENT_NAME[to], text: `${ACTION_VERB[d.action] || d.action} ${first(d.name)}${d.template ? ` (${d.template})` : ''}. ${short(d.reason, 140)}${to === 'riya' && !riya.enabled ? ' (suggestion: hand-overs to Riya are off)' : ''}`, leadId: d.leadId });
+    if (to === 'oliver' || ['chase', 'qualify'].includes(d.action)) continue;                             // carried out by Oliver himself, shown above
+    channel.push({ at: d.at, from: 'Oliver', to: to === 'shailen' ? 'Shailen' : AGENT_NAME[to], text: `${ACTION_VERB[d.action] || d.action} ${first(d.name)}${d.template ? ` (${d.template})` : ''}. ${short(d.todo || d.reason, 140)}${to === 'riya' && !riya.enabled ? ' (suggestion: hand-overs to Riya are off)' : ''}`, leadId: d.leadId });
   }
   for (const c of calls.filter((x) => x.status !== 'cancelled')) {
     const what = c.status === 'not_connected' ? 'no answer' : OUTCOME[c.outcome || ''] || c.outcome || c.status;
@@ -124,7 +142,7 @@ export async function buildBoard(admin: SupabaseClient, ws: string, now: number)
     channel.push({ at: coach.at, from: 'Arthur', to: 'Team', text: coach.headline });
     coach.focus.forEach((f, i) => channel.push({ at: new Date(ms(coach.at) - (i + 1)).toISOString(), from: 'Arthur', to: i === 0 ? 'Oliver' : 'Team', text: `Priority ${i + 1}: ${f}` }));
   }
-  for (const t of agents.todo.filter((x) => isToday(x.at))) channel.push({ at: t.at, from: t.by === 'charlotte' ? 'Charlotte' : 'George', to: 'Shailen', text: t.what, leadId: t.leadId });
+  for (const t of agents.todo.filter((x) => isToday(x.at))) channel.push({ at: t.at, from: t.by === 'charlotte' ? 'Charlotte' : t.by === 'oliver' ? 'Oliver' : 'George', to: 'Shailen', text: t.what, leadId: t.leadId });
   for (const s of sent.filter((x) => AUS_KEYS.includes(x.automation_key))) channel.push({ at: s.sent_at, from: 'Lucy', text: `Sent ${s.detail || s.automation_key} to ${first(nameOf.get(s.lead_id || '') || 'an Australia lead')}.`, leadId: s.lead_id });
   for (const m of meets.filter((x) => isToday(x.created_at) && x.source === 'booking_page')) channel.push({ at: m.created_at, from: 'Booking page', to: 'George', text: `${first(m.client_name)} booked ${fmtSlot(m.starts_at)}.`, leadId: m.lead_id });
   channel.sort((a, b) => b.at.localeCompare(a.at));
@@ -146,6 +164,7 @@ export async function buildBoard(admin: SupabaseClient, ws: string, now: number)
   const harrietToday = sent.filter((s) => s.automation_key === 'qualifier').length;
   const lucyToday = sent.filter((s) => AUS_KEYS.includes(s.automation_key)).length;
   const lucyOn = AUS_KEYS.some((k) => on.get(k));
+  const ausRun = agents.aus?.run;
   const screenOn = !!rules.get(RULE.screener)?.enabled;
   const screens = Object.values(agents.screen || {}).filter((e) => ms(e.startsAt) >= now - 3_600_000).sort((a, b) => ms(a.startsAt) - ms(b.startsAt));
   const screenWhat = (e: NonNullable<typeof agents.screen>[string]) => e.cancelled ? `cancelled: ${e.decided?.reason || ''}`
@@ -157,12 +176,16 @@ export async function buildBoard(admin: SupabaseClient, ws: string, now: number)
 
   const cards: Record<AgentId, { on: boolean; now: string; stat: string; done: Line[]; next: Line[]; note?: string }> = {
     oliver: {
-      on: !!lastRun && now - ms(lastRun.at) < 45 * 60_000,
-      now: lastRun ? (lastRun.due > lastRun.decided ? `Planning, ${lastRun.due - lastRun.decided} leads waiting for a look` : 'Every open lead has a plan') : 'Starts after the upload',
-      stat: `${planner.plannedToday} planned today · ${planner.dueTotal} steps due`,
-      done: planner.today.filter((d) => isToday(d.at)).map((d) => ({ at: d.at, text: `${first(d.name)} → ${ASSIGNEE[d.action] ? (ASSIGNEE[d.action] === 'shailen' ? 'Shailen' : AGENT_NAME[ASSIGNEE[d.action] as AgentId]) : d.action}: ${short(d.reason, 80)}`, leadId: d.leadId })),
-      next: [{ at: '', text: lastRun ? `${Math.max(0, lastRun.due - lastRun.decided)} leads changed or due for a fresh look (24 every 10 minutes)` : 'First run 10 minutes after the upload' }, ...(coach ? coach.focus.slice(0, 3).map((f) => ({ at: coach.at, text: `Arthur's priority: ${short(f, 110)}` })) : [])],
-      note: riya.enabled ? `Hand-overs to Riya on: ${riyaToday} of ${riya.cap} today` : 'Hand-overs to Riya are off: Oliver only suggests calls',
+      on: oliverOn && !!lastRun && now - ms(lastRun.at) < 45 * 60_000,
+      now: !oliverOn ? `Trial mode · would act on ${oliToday.length} today` : lastRun && lastRun.due > lastRun.decided ? `Acting · ${lastRun.due - lastRun.decided} leads waiting for a fresh look` : `Acting · ${oliToday.filter((x) => !x.shadow && x.ok).length} steps handed out today`,
+      stat: `A ${groups.A_eligible || 0} · B ${groups.B_after_call || 0} · C ${groups.C_no_cv || 0} · D ${groups.D_missed || 0} · ${planner.dueTotal} steps due`,
+      done: oliToday.slice().reverse().slice(0, 8).map((x) => ({ at: x.at, text: `${x.to !== 'Oliver' ? `→ ${x.to}: ` : ''}${short(x.text, 120)}`, leadId: x.leadId })),
+      next: [
+        ...Object.entries(GROUP_LABEL).map(([k, label]) => ({ at: '', text: `${k[0]} · ${label}: ${groups[k] || 0}` })),
+        { at: '', text: lastRun ? `${Math.max(0, lastRun.due - lastRun.decided)} leads changed or due for a fresh look (32 every 10 minutes)` : 'First run 10 minutes after the upload' },
+        ...(coach ? coach.focus.slice(0, 2).map((f) => ({ at: coach.at, text: `Arthur's priority: ${short(f, 110)}` })) : []),
+      ],
+      note: `${oliverOn ? 'Switch on: his steps are carried out' : 'Switch off: trial mode, nothing is sent'} · Riya hand-overs ${riya.enabled ? `on, ${riyaToday} of ${riya.cap} today` : 'off'}`,
     },
     riya: {
       on: callOn,
@@ -219,10 +242,14 @@ export async function buildBoard(admin: SupabaseClient, ws: string, now: number)
     },
     lucy: {
       on: lucyOn,
-      now: lucyOn ? `${ausActive.count || 0} Australia leads in the follow-ups` : 'Off',
-      stat: `${lucyToday} sent today`,
+      now: `${lucyOn ? `${ausActive.count || 0} in the CV follow-ups` : 'CV follow-ups off'} · journey ${ausRun?.live ? 'on' : 'trial mode'}`,
+      stat: `${lucyToday + (agents.aus?.log || []).filter((x) => isToday(x.at) && !x.would).length} sent today · ${ausRun ? `${ausRun.fit} fit · ${ausRun.gap} not yet · ${ausRun.booked} booked` : 'no Australia checks yet'}`,
       done: done('Lucy'),
-      next: lucyOn ? [{ at: '', text: 'New Australia leads get a1 within minutes, then a2, a3, a4 on days 1, 3 and 7' }] : [{ at: '', text: 'Switch on AUS T1 and A2–A4 in Settings → Automation' }],
+      next: [
+        ...(ausRun ? [{ at: ausRun.at, text: `${ausRun.chasing} on the Australia call-booking chase · ${ausRun.nurturing} in Australia nurture · ${ausRun.due} steps due` }] : []),
+        ...(ausRun?.skipped || []).slice(0, 2).map((t) => ({ at: ausRun!.at, text: `Waiting: ${short(t, 110)}` })),
+        lucyOn ? { at: '', text: 'New Australia leads get a1 within minutes, then a2, a3, a4 on days 1, 3 and 7' } : { at: '', text: 'Switch on AUS T1 and A2–A4 in Settings → Automation' },
+      ],
     },
   };
   for (const id of ['james', 'george', 'emily'] as AgentId[]) {
@@ -233,9 +260,9 @@ export async function buildBoard(admin: SupabaseClient, ws: string, now: number)
   const doneToday = channel.filter((m) => isToday(m.at) && m.from !== 'Oliver' && m.from !== 'Arthur').length;
   const doing = queued.length + (agents.lineup?.showup.length || 0) + (agents.nurture?.day === istDay(now) ? agents.nurture.queue.length : 0) + (idx.qualify?.day === istDay(now) ? idx.qualify.queue.length : 0);
   const needs: { name: string; what: string; leadId: string | null; from: string; at: string; meetingId?: string; conv?: string; canReply?: boolean }[] = [
-    ...agents.todo.slice().reverse().map((t) => ({ name: t.name, what: t.what, leadId: t.leadId, from: t.by === 'charlotte' ? 'Charlotte' : 'George', at: t.at, meetingId: t.meetingId })),
+    ...agents.todo.slice().reverse().map((t) => ({ name: t.name, what: t.what, leadId: t.leadId, from: t.by === 'charlotte' ? 'Charlotte' : t.by === 'oliver' ? 'Oliver' : 'George', at: t.at, meetingId: t.meetingId })),
     ...holds.map(([conv, h]) => ({ name: h.name, what: short(h.reason, 160), leadId: convLead.get(conv) || null, from: 'James', at: h.at, conv })),
-    ...forAgent('shailen').filter((d) => d.priority === 'high').slice(0, 15).map((d) => ({ name: d.name, what: short(d.reason, 160), leadId: d.leadId, from: 'Oliver', at: d.at })),
+    ...forAgent('shailen').filter((d) => d.priority === 'high').slice(0, 15).map((d) => ({ name: d.name, what: short(d.todo ? `${d.todo} — ${d.reason}` : d.reason, 180), leadId: d.leadId, from: 'Oliver', at: d.at })),
   ];
   // James's items: the lead (for "open chat") and whether WhatsApp still allows a typed reply (24-hour window).
   const holdConvs = holds.map(([c]) => c);
@@ -285,8 +312,8 @@ export async function ownerOf(admin: SupabaseClient, ws: string, conv: string, n
   const d = plans.get(leadId);
   if (d) {
     const to = ASSIGNEE[d.action];
-    const label: Record<string, string> = { ai_call: 'suggests a phone call', reply_now: 'reply needed', qualify: 'suggests the quick questions', nurture: 'nurture', send_template: `suggests ${d.template || 'a template'}`, team: 'needs you', wait: `wait ${d.inDays} day${d.inDays === 1 ? '' : 's'}`, stop: 'no more messages' };
-    return { owner: to === 'shailen' ? 'Shailen' : 'Oliver', text: label[d.action] || d.action, reason: d.reason };
+    const label: Record<string, string> = { chase: 'call-booking chase next', ai_call: 'suggests a phone call', reply_now: 'reply needed', qualify: 'suggests the quick questions', nurture: 'nurture', send_template: `suggests ${d.template || 'a template'}`, team: 'needs you', wait: `wait ${d.inDays} day${d.inDays === 1 ? '' : 's'}`, stop: 'no more messages' };
+    return { owner: to === 'shailen' ? 'Shailen' : 'Oliver', text: label[d.action] || d.action, reason: d.todo || d.reason };
   }
   return { owner: null, text: null };
 }

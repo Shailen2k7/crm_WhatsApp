@@ -24,6 +24,16 @@ export function isTemplateHeaderPath(path: string | null | undefined): boolean {
   return !!path && path.startsWith(`${TEMPLATE_HEADER_ROOT}/`);
 }
 
+/**
+ * Files shared by many messages: template PDFs, the Australia guide pictures
+ * and brochures, email pictures. Deleting one chat message must never delete
+ * one of these (every other send points at the same file).
+ */
+export const SHARED_ASSET_ROOTS = [`${TEMPLATE_HEADER_ROOT}/`, 'aus-guides/', 'aus-brochures/', 'email-assets/'];
+export function isSharedAssetPath(path: string | null | undefined): boolean {
+  return !!path && SHARED_ASSET_ROOTS.some((r) => path.startsWith(r));
+}
+
 /** "template-headers/gtv_e1/GTV.pdf" → "gtv_e1". */
 export function templateOfHeaderPath(path: string | null | undefined): string | null {
   if (!isTemplateHeaderPath(path)) return null;
@@ -44,4 +54,21 @@ export async function templateHeaderDoc(admin: SupabaseClient, bucket: string, t
     mime: meta.mimetype || 'application/pdf',
     size: meta.size || 0,
   };
+}
+
+/**
+ * A specific header file instead of the template's own (Lucy sends
+ * auseligible189190 with the 190 brochure to 190-only leads). Only shared
+ * asset folders are allowed; null when the file is not there.
+ */
+export async function headerDocAt(admin: SupabaseClient, bucket: string, path: string): Promise<HeaderDoc | null> {
+  if (!isSharedAssetPath(path)) return null;
+  const i = path.lastIndexOf('/');
+  const folder = path.slice(0, i), name = path.slice(i + 1);
+  const { data, error } = await admin.storage.from(bucket).list(folder, { limit: 100, search: name });
+  if (error || !data) return null;
+  const file = data.find((f) => f.name === name);
+  if (!file) return null;
+  const meta = (file.metadata || {}) as { mimetype?: string; size?: number };
+  return { path, name, mime: meta.mimetype || 'application/pdf', size: meta.size || 0 };
 }

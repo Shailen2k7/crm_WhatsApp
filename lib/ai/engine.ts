@@ -39,6 +39,7 @@ import {
   type ChatContext, type ChatFile, type ChatMessage, type Checked, type LeadFacts, type Thinker,
 } from './brain';
 import { loadLearned, learnedBlock } from './learned';
+import { applyAus } from '@/lib/aus/james';
 import { NOT_ELIGIBLE_MESSAGE, DOCTOR_ROUTE_MESSAGE, DENTIST_ROUTE_MESSAGE } from './playbook';
 import {
   loadConfig, loadIndex, loadState, loadStates, record, saveIndex, saveState,
@@ -209,6 +210,7 @@ export async function runAssistant(opts: {
     if (ctx.hasTime()) await releaseHolds(run).catch((e) => { report.errors.push(`holds: ${e instanceof Error ? e.message : 'failed'}`); });
     if (ctx.hasTime() && config.followUps) await enrolEligible(run).catch((e) => { report.errors.push(`enrol: ${e instanceof Error ? e.message : 'failed'}`); });
     if (ctx.hasTime()) await runQualifier(run).catch((e) => { report.errors.push(`qualifier: ${e instanceof Error ? e.message : 'failed'}`); });
+    if (ctx.hasTime() && config.followUps) await enrolFromOliver(run).catch((e) => { report.errors.push(`oliver: ${e instanceof Error ? e.message : 'failed'}`); });
     if (ctx.hasTime() && config.followUps) await enrolLinkedIn(run).catch((e) => { report.errors.push(`linkedin: ${e instanceof Error ? e.message : 'failed'}`); });
     if (ctx.hasTime() && config.followUps) await chaseAfterAiCalls(run).catch((e) => { report.errors.push(`ai calls: ${e instanceof Error ? e.message : 'failed'}`); });
     if (ctx.hasTime() && config.followUps) await sendFollowUps(run).catch((e) => { report.errors.push(`follow-ups: ${e instanceof Error ? e.message : 'failed'}`); });
@@ -333,6 +335,8 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
     await handOver(run, conv, state, name, plan.error);
     return settle(null, '');
   }
+  // AUSTRALIA only (21 Dec 2026): the guide picture goes with the reply, and James's route goes on the lead.
+  if (australia && thought.decision.aus) await applyAus(run, conv, state, lead, name, thought.decision.aus, checked.kind === 'reply' ? plan.steps : null);
   state.plan = { inboundId: newest.id, madeAt: new Date(now).toISOString(), kind: checked.kind, steps: plan.steps };
   state.slotTaken = undefined;
   await settle(null, '');
@@ -777,6 +781,35 @@ async function enrolEligible(run: Run): Promise<void> {
   }
 }
 
+/**
+ * Oliver's "chase" steps (Shailen, 21 Dec 2026): the people he hands to James join the
+ * call-booking chase, first step due now. He writes them to relay_settings
+ * "oliver_chase" (lib/planner/act.ts); this run is the only writer of the chase list,
+ * so it is picked up here. Each request is taken once.
+ */
+async function enrolFromOliver(run: Run): Promise<void> {
+  const { admin, ws, now, idx } = run;
+  const { data } = await admin.from('relay_settings').select('value').eq('workspace_id', ws).eq('key', 'oliver_chase').maybeSingle();
+  let items: Record<string, { leadId: string; name: string; phone: string; at: string; why: string }> = {};
+  try { items = (JSON.parse((data as { value: string } | null)?.value || '{}') as { items?: typeof items }).items || {}; } catch { return; }
+  const taken = (idx.oliverTaken ??= {});
+  for (const [k, at] of Object.entries(taken)) if (now - ms(at) > 30 * 86_400_000) delete taken[k];
+  let added = 0;
+  for (const [conv, it] of Object.entries(items)) {
+    if (taken[conv] === it.at) continue;
+    taken[conv] = it.at;
+    if (idx.followUps[conv]) continue;
+    // Oliver asked for it, so a chase that ran its course long ago may run again (steps sent in the last 30 days are skipped).
+    delete (idx.chased ??= {})[conv];
+    idx.followUps[conv] = { since: new Date(now - FOLLOW_UP_GAPS_MS[0]).toISOString(), step: 0, name: it.name, phone: it.phone, leadId: it.leadId };
+    added++;
+  }
+  if (added) {
+    idx.activity.push({ at: new Date(now).toISOString(), conversationId: '', name: 'Call-booking chase', kind: 'enrolled', note: `Oliver handed ${added} ${added === 1 ? 'person' : 'people'} to the call-booking chase.` });
+    idx.activity = idx.activity.slice(-300);
+  }
+}
+
 // ---- after an AI phone call (Shailen, 15 Dec 2026) ---------------------------------
 // Riya (the CRM's AI caller) reaches someone but they cannot talk properly: a bad
 // line, they never spoke, they asked for WhatsApp or a call back with no time, or
@@ -840,7 +873,7 @@ async function chaseAfterAiCalls(run: Run): Promise<void> {
 
     const [state, leadRes, suppRes, meetings, sentRes, saidRes, autoRes, eco] = await Promise.all([
       loadState(admin, ws, conv.id),
-      admin.from('leads').select('id, full_name, stage, visa_type, eligibility, retired_at, tags').eq('id', call.lead_id as string).maybeSingle(),
+      admin.from('leads').select('id, full_name, stage, visa_type, eligibility, retired_at, tags, profile_received, cv_path, eligibility_source').eq('id', call.lead_id as string).maybeSingle(),
       admin.from('relay_suppressions').select('id').eq('workspace_id', ws).eq('phone_e164', conv.phone_e164).limit(1),
       meetingsFor(admin, ws, { leadId: call.lead_id, phoneE164: conv.phone_e164, email: null }),
       admin.from('relay_messages').select('template_name').eq('conversation_id', conv.id).eq('direction', 'out')
@@ -852,8 +885,12 @@ async function chaseAfterAiCalls(run: Run): Promise<void> {
         .neq('status', 'failed').gte('created_at', new Date(now - CROSS_ENGINE_GAP_MS).toISOString()).limit(1),
       ecosystemStatesByConv(admin, [conv.id], now),
     ]);
-    const lead = leadRes.data as { full_name: string | null; stage: string | null; visa_type: string | null; eligibility: string | null; retired_at: string | null; tags: string[] | null } | null;
+    const lead = leadRes.data as { full_name: string | null; stage: string | null; visa_type: string | null; eligibility: string | null; retired_at: string | null; tags: string[] | null; profile_received: boolean | null; cv_path: string | null; eligibility_source: string | null } | null;
     if (!lead || lead.retired_at || CLOSED_STAGES.has((lead.stage || '').toLowerCase()) || (lead.tags || []).includes('australia')) { skip(); continue; }
+    // A PROFILE call (no CV yet, 21 Dec 2026): Riya asked about their work. No call-booking chase for
+    // them: Oliver reads the call and decides the next step (usually asking for the CV or LinkedIn).
+    const profileSeen = !!lead.profile_received || !!lead.cv_path || ['ai', 'manual'].includes(lead.eligibility_source || '');
+    if (!(['eligible', 'highly_eligible'].includes(lead.eligibility || '') && profileSeen)) { skip(); continue; }
     if ((suppRes.data || []).length || state.noChase || state.status === 'off') { skip(); continue; }
     if (meetings.some((m) => m.status === 'upcoming')) { skip(); continue; }
     if (((saidRes.data || []) as { body: string }[]).some((m) => NO_CHASE_RE.test(m.body || ''))) { skip(); continue; }

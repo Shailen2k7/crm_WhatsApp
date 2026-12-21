@@ -16,11 +16,13 @@
 // Rows are marked created_by = null, which is how agent-queued calls are counted.
 // =============================================================================
 import { NO_CHASE_RE } from '@/lib/ai/engine';
+import { AUS_FIT_TAGS } from '@/lib/aus/facts';
 import { loadState } from '@/lib/ai/store';
 import { DAY, CLOSED_STAGES, istDay, type Admin } from '@/lib/agents/common';
 
 export const RIYA_AUTO_KEY = 'team_riya_auto';
-export interface RiyaAsk { from: 'oliver' | 'george'; leadId: string; conv: string | null; name: string; why: string; at: string }
+/** purpose "book": their profile was seen, Riya books the call. "profile" (no CV yet, Oliver only): she asks about their work and books only if they fit. */
+export interface RiyaAsk { from: 'oliver' | 'george' | 'lucy'; leadId: string; conv: string | null; name: string; why: string; at: string; purpose?: 'book' | 'profile' | 'aus' }
 export interface Handoff { at: string; from: string; to: string; leadId: string; conv: string | null; name: string; why: string }
 
 export async function riyaAuto(admin: Admin, ws: string): Promise<{ enabled: boolean; cap: number; exists: boolean }> {
@@ -53,11 +55,14 @@ export async function handToRiya(admin: Admin, durable: Admin, ws: string, now: 
       admin.from('meetings').select('id').eq('lead_id', a.leadId).eq('status', 'upcoming').limit(1),
       admin.from('relay_conversations').select('id, phone_e164').eq('workspace_id', ws).eq('lead_id', a.leadId).order('last_message_at', { ascending: false }).limit(1),
     ]);
-    const lead = leadRes.data as { full_name: string | null; phone: string | null; stage: string | null; eligibility: string | null; retired_at: string | null } | null;
+    const lead = leadRes.data as { full_name: string | null; phone: string | null; stage: string | null; eligibility: string | null; retired_at: string | null; tags: string[] | null } | null;
     const conv = ((convRes.data || []) as { id: string; phone_e164: string }[])[0];
     const refuse = (why: string) => { out.refused[a.leadId] = why; };
     if (!lead || lead.retired_at) { refuse('not in the CRM'); continue; }
-    if (!['eligible', 'highly_eligible'].includes(lead.eligibility || '')) { refuse('not rated eligible'); continue; }
+    // Australia leads (21 Dec 2026): only once James has assessed them as at least 50% eligible; Riya uses her Australia script.
+    const aus = (lead.tags || []).includes('australia');
+    if (aus ? !(lead.tags || []).some((t) => AUS_FIT_TAGS.includes(t)) : a.purpose === 'aus') { refuse(aus ? 'an Australia lead James has not assessed as a fit' : 'not an Australia lead'); continue; }
+    if (!aus && (a.purpose === 'profile' ? lead.eligibility === 'not_eligible' : !['eligible', 'highly_eligible'].includes(lead.eligibility || ''))) { refuse(a.purpose === 'profile' ? 'rated not eligible' : 'not rated eligible'); continue; }
     if (lead.stage && CLOSED_STAGES.has(lead.stage)) { refuse(`stage ${lead.stage}`); continue; }
     const digits = (lead.phone || conv?.phone_e164 || '').replace(/\D/g, '');
     const e164 = digits.length === 10 ? `+91${digits}` : digits.length === 12 && digits.startsWith('91') ? `+${digits}` : null;

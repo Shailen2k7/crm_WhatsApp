@@ -1,7 +1,7 @@
 // =============================================================================
 // THE AGENTS RUN — every 5 minutes (netlify/functions/agents.mts).
 // Coach (once a day, after 8pm IST, alone in its run) · otherwise the
-// Call screener (Charlotte), the Show-up & After-call agent, then the Nurture agent. Each only sends when its
+// Call screener (Charlotte), the Show-up & After-call agent, Riya's hand-overs, Oliver's steps, then the Nurture agent. Each only sends when its
 // switch (relay_automations agent_noshow / agent_aftercall / agent_nurture) is ON.
 // =============================================================================
 import type { RunContext } from '@/lib/automation/run-context';
@@ -11,8 +11,9 @@ import { runShowup } from './showup';
 import { runNurture } from './nurture';
 import { runScreener } from './screener';
 import { coachDue, runCoach } from './coach';
-import { loadSummary } from '@/lib/planner/planner';
 import { handToRiya, riyaAuto, type RiyaAsk } from '@/lib/team/riya';
+import { runAustralia } from '@/lib/aus/journey';
+import { runOliver } from '@/lib/planner/act';
 
 export async function runAgents(opts: { admin: Admin; durable: Admin; ctx: RunContext; only?: 'coach' | 'nurture_build' }) {
   const { admin, durable, ctx } = opts;
@@ -45,28 +46,30 @@ export async function runAgents(opts: { admin: Admin; durable: Admin; ctx: RunCo
         const s = await runShowup({ admin, durable, ctx, ws, now, store, rules, followUps });
         report.showup = { sent: s.sent, planned: s.planned.length, skipped: s.skipped.slice(0, 10) };
       }
-      // HAND-OVERS TO RIYA: Oliver's "AI call now" decisions and George's requests,
-      // only while the team_riya_auto switch is on, a few per run, 20 a day.
+      // HAND-OVERS TO RIYA from George (missed call / silent after the call), while team_riya_auto is on.
       if (opts.only !== 'nurture_build' && ctx.hasTime() && (await riyaAuto(admin, ws)).enabled) {
-        const calls = (await loadSummary(admin, ws)).top.ai_call || [];      // Oliver's "call now" decisions, best first
-        const seen = (store.seen ??= {});
-        const fromOliver: RiyaAsk[] = calls
-          .filter((d) => d.priority !== 'low' && now - new Date(d.at).getTime() < 2 * 86_400_000 && seen[d.leadId] !== d.at)
-          .map((d) => ({ from: 'oliver' as const, leadId: d.leadId, conv: d.conv, name: d.name, why: d.reason, at: d.at }));
-        const fromGeorge: RiyaAsk[] = (store.asks || []).filter((a) => !a.done && !a.refused).map((a) => ({ from: 'george' as const, ...a }));
-        const asks = [...fromGeorge, ...fromOliver].slice(0, 8);
-        const r = await handToRiya(admin, durable, ws, now, asks);
-        for (const a of asks) {
-          const ok = r.done.find((h) => h.leadId === a.leadId);
-          const no = r.refused[a.leadId];
-          if (!ok && !no) continue;                                            // not reached this run (daily limit): try again later
-          if (a.from === 'oliver') seen[a.leadId] = a.at;
-          else { const g = (store.asks || []).find((x) => x.leadId === a.leadId); if (g) { if (ok) g.done = ok.at; else g.refused = no; } }
+        const asks: RiyaAsk[] = (store.asks || []).filter((a) => !a.done && !a.refused).map((a) => ({ from: 'george' as const, purpose: 'book' as const, ...a })).slice(0, 6);
+        if (asks.length) {
+          const r = await handToRiya(admin, durable, ws, now, asks);
+          for (const a of asks) {
+            const ok = r.done.find((h) => h.leadId === a.leadId);
+            const no = r.refused[a.leadId];
+            const g = (store.asks || []).find((x) => x.leadId === a.leadId);
+            if (g && ok) g.done = ok.at; else if (g && no) g.refused = no;
+          }
+          (store.handoffs ??= []).push(...r.done);
+          report.riya = { handed: r.done.length, refused: Object.keys(r.refused).length };
         }
-        (store.handoffs ??= []).push(...r.done);
-        const still = new Set(calls.map((d) => d.leadId));
-        for (const k of Object.keys(seen)) if (!still.has(k)) delete seen[k];
-        report.riya = { handed: r.done.length, refused: Object.keys(r.refused).length };
+      }
+      // OLIVER: his due steps, carried out by the teammate who does each (lib/planner/act.ts).
+      if (opts.only !== 'nurture_build' && ctx.hasTime()) {
+        try { report.oliver = await runOliver({ admin, durable, ctx, ws, now, store, rules, followUps }); }
+        catch (e) { report.oliver = { error: e instanceof Error ? e.message : 'failed' }; }
+      }
+      // LUCY · the Australia journey after James's check (lib/aus/journey.ts). Australia leads only.
+      if (opts.only !== 'nurture_build' && ctx.hasTime()) {
+        try { report.australia = await runAustralia({ admin, durable, ctx, ws, now, store, rules, followUps }); }
+        catch (e) { report.australia = { error: e instanceof Error ? e.message : 'failed' }; }
       }
       if (ctx.hasTime()) {
         if (opts.only === 'nurture_build') store.nurture = undefined;

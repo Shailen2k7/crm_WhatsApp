@@ -19,7 +19,7 @@ interface Msg { at: string; from: string; to?: string; text: string; leadId?: st
 interface Need { name: string; what: string; leadId: string | null; from: string; at: string; meetingId?: string; conv?: string; canReply?: boolean }
 interface Board {
   isAdmin: boolean; at: string;
-  score: { bookedToday: number; bookedWeek: number; heldToday: number; heldWeek: number; noShowWeek: number; showUp: number | null; wonWeek: number; wonValue: string | null };
+  score: { bookedToday: number; bookedWeek: number; heldToday: number; heldWeek: number; noShowWeek: number; showUp: number | null; wonWeek: number; wonValue: string | null; aheadWeek?: number; aheadGood?: number };
   agents: Agent[]; channel: Msg[];
   tasks: { todo: number; doing: number; done: number };
   needs: Need[];
@@ -102,10 +102,11 @@ export function TeamPanel({ isMobile, onOpenChat }: { isMobile: boolean; onOpenC
         {error && <Note tone="error">{error}</Note>}
 
         {/* ── scoreboard ── */}
-        <div style={{ display: 'grid', gap: 10, gridTemplateColumns: `repeat(${isMobile ? 2 : 4}, minmax(0,1fr))` }}>
+        <div style={{ display: 'grid', gap: 10, gridTemplateColumns: `repeat(${isMobile ? 2 : 5}, minmax(0,1fr))` }}>
           <Score icon={<CalendarCheck size={13} />} label="Calls booked today" value={num(s.bookedToday)} sub={`${num(s.bookedWeek)} in the last 7 days`} good={s.bookedToday > 0} />
           <Score icon={<UserRoundCheck size={13} />} label="Show-up rate" value={s.showUp === null ? '—' : `${s.showUp}%`} sub={`${num(s.noShowWeek)} no-shows this week`} good={(s.showUp ?? 0) >= 80} />
           <Score icon={<PhoneCall size={13} />} label="Calls held today" value={num(s.heldToday)} sub={`${num(s.heldWeek)} in the last 7 days`} good={s.heldToday > 0} />
+          <Score icon={<CheckCircle2 size={13} />} label="Quality calls ahead" value={s.aheadWeek ? `${num(s.aheadGood || 0)}/${num(s.aheadWeek)}` : '—'} sub="next 7 days, profile seen" good={!!s.aheadWeek && (s.aheadGood || 0) / s.aheadWeek >= 0.8} />
           <Score icon={<IndianRupee size={13} />} label="Won this week" value={s.wonValue || num(s.wonWeek)} sub={`${num(s.wonWeek)} client${s.wonWeek === 1 ? '' : 's'}`} good={s.wonWeek > 0} />
         </div>
 

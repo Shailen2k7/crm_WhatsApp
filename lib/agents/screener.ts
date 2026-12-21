@@ -228,6 +228,7 @@ export async function runScreener(opts: {
       out.toShailen += 1;
       if (live && !store.todo.some((t) => t.meetingId === m.id && t.by === 'charlotte')) {
         store.todo.push({ leadId: lead.id, conv: conv?.id || null, name, what: short(`Call ${new Date(startMs).toLocaleString('en-GB', { timeZone: 'Asia/Kolkata', weekday: 'short', hour: 'numeric', minute: '2-digit' })} (${camp.label}): ${verdict.reason} Keep it, or cancel it in the CRM.`, 220), due: m.starts_at, meetingId: m.id, at: new Date(now).toISOString(), by: 'charlotte' });
+        log(store, { agent: 'screener', name, conv: conv?.id || null, leadId: lead.id, note: `Asked Shailen to decide on the ${camp.label} call: ${short(verdict.reason, 160)}` }, now);
       }
       continue;
     }
@@ -253,6 +254,7 @@ export function briefOf(a: { lead: Lead; meeting: Meeting; camp: { key: string; 
     `Campaign: ${a.camp.label}.`,
     `Form answers: ${intake}. Field: ${a.lead.industry || 'not given'}.`,
     `Rating in the CRM: ${a.lead.eligibility || 'none'}.`,
+    ...(campaignOf(a.lead, []).key === 'australia' ? [`Australia check: ${(a.lead.tags || []).find((t) => t.startsWith('aus_')) || 'not assessed yet'}.`] : []),
     `CV on file: ${a.hasCv ? 'yes' : 'no'}. LinkedIn link in the chat: ${a.hasLinkedIn ? 'yes' : 'no'}.`,
     `We asked them for their LinkedIn before the call: ${a.asked ? 'yes' : 'no'}.`,
     `Note they typed when booking: ${short(a.meeting.notes, 300) || 'none'}.`,
@@ -267,7 +269,7 @@ export const SCREEN_PROMPT = `You screen calls booked with Shailen, founder of M
 Routes by campaign:
 - UK Global Talent Visa: professionals in tech (software, data, AI, cloud, cybersecurity, product), research (PhD, researchers, academics, scientists, engineers in R&D) and arts and culture, normally with several years of experience.
 - UK Innovator Founder Visa: people with their own business idea or company to start in the UK.
-- Australian PR (189, 190, National Innovation Visa 858): skilled professionals, mainly tech, engineering, research and healthcare.
+- Australian PR (Shailen, 21 Dec 2026): Skilled PR 189/190 for nurses and healthcare professionals, doctors, pharmacists, civil, mechanical and electrical engineers, teachers, carpenters, electricians and plumbers, ICT and cyber security professionals, and science professionals, under 45; the National Innovation Visa 858 for highly accomplished IT, research, medical or engineering people. For an Australia booking, the "Australia check" line counts instead of the CRM rating: aus_189190, aus_190 or aus_858 = keep; aus_not_fit = cancel; aus_gap = ask_shailen. "Skilled" visas to Australia are what this campaign is for: only a UK Skilled Worker visa or a sponsored job counts as another visa.
 
 keep: they shared a LinkedIn link or CV, or wrote clear details of their work in the chat or booking note (at least their industry and job role), and nothing shows they only want something we do not do. When in doubt between keep and cancel because of thin details, choose ask_shailen.
 cancel, only in these cases:

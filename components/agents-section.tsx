@@ -90,6 +90,15 @@ export function AgentsSection({ onOpenChat }: { onOpenChat: (key: string) => voi
         {sw('agent_aftercall', 'After-call follow-up', `Held GTV calls of the last 30 days: Claude reads the call notes first (${num(d.notesRead)} read) — junk, not interested or another visa get nothing, promised callbacks become your to-dos. Then gf1 two days after the chat goes quiet, gf2 three days later, gf3 five days after that.`)}
       </SectionCard>
 
+      <SectionCard title="Oliver · revenue manager" hint="Reads every open lead every few hours (form answers, CV, LinkedIn, the chat, your comments, call notes, Riya's calls) and sorts them: A eligible with no call, B after the call and deciding, C good field but no CV, D missed their call. Each gets one step for the right teammate.">
+        {sw('agent_oliver', 'Revenue manager acts', 'On: his due steps are carried out, 10am–7pm IST: James chases eligible people for a call, Oliver sends one fitting template (never one they had in 30 days), Riya calls no-CV leads in tech, research or arts to ask about their work and books only if they fit (needs Riya hand-overs on too). The usual checks run before every message. Off = trial mode: the Team page shows what he would do. Daily limit = his template sends.')}
+      </SectionCard>
+
+      <SectionCard title="Lucy · Australia journey" hint="Australia leads only. James teaches them their route, fee (AUD 4,000 in three phases) and timeline on WhatsApp with the guide pictures, and tags the lead: 189/190, 190 or 858 (at least 50% eligible), not yet, or not a fit. GTV and IFV leads are never touched.">
+        {sw('agent_australia', 'Australia journey', 'Fit leads get auseligible189190 or auseligible858 with the brochure PDF, then cbr1aus, cbr2aus, cbr3aus after 2, 3 and 4 quiet days until they book; still silent, Riya calls them with her Australia script (needs Riya hand-overs on). Not-yet leads and finished chases get ausn1–ausn3, one every 14 days. 10am–7pm IST, the usual checks before every message. Off = trial mode: the Team page shows what Lucy would send. Daily limit = her sends.')}
+        {sw('aus_email', 'Brochure email', 'Fit Australia leads with an email address get the brochure for their visa by email from the CRM, and a reminder to book the call two days later if they have not booked. Off = no emails.')}
+      </SectionCard>
+
       <SectionCard title="Charlotte · call screener" hint="Checks every call people book themselves on your booking page. Never touches anyone rated eligible or highly eligible, spotlight leads, leads with a team comment, calls booked by James or Riya, or anyone who already had a call with you.">
         {sw('agent_screener', 'Call screener', 'No CV or LinkedIn: sc1 asks for LinkedIn right after the booking, sc2 reminds 6 hours before. 3 hours before the call Claude decides with the campaign (GTV, Innovator Founder or Australian PR): keep, cancel (no profile, rated not eligible, wants a sponsored job or another visa; sc3 is sent) or ask you. Off = trial mode: it shows on the Team page what it would do and sends nothing. It waits for templates sc1, sc2 and sc3.')}
       </SectionCard>
@@ -102,6 +111,7 @@ export function AgentsSection({ onOpenChat }: { onOpenChat: (key: string) => voi
           </div>
         ) : null}
         {d.isAdmin && <div style={{ marginTop: 8 }}><Btn small kind="ghost" busy={busy === 'nb'} onClick={() => post('nb', { only: 'nurture_build' }, '/api/agents/run')} title="Make today's list now (sends nothing)"><Sparkles size={13} /> Make today’s list now</Btn></div>}
+        {sw('meta_block_email', 'WhatsApp-blocked email', 'When Meta refuses our WhatsApp messages to someone ("healthy ecosystem") and nothing of ours has reached them since, Emily emails them once from the CRM: WhatsApp is not delivering our messages, please send us "Hi" on WhatsApp. A picture of the block is in the email. Only leads with an email, not closed, not unsubscribed, no STOP. Once they message us, James takes over. 9am–9pm IST. Off = no emails.')}
       </SectionCard>
 
       <SectionCard

@@ -11,7 +11,10 @@
 // Only one run executes at a time (the run lock), so the index is written by
 // one writer; the page's buttons change single chats and re-read before saving.
 // =============================================================================
+import { agentNoteByConv } from '@/lib/team/notes';
 import type { SupabaseClient } from '@supabase/supabase-js';
+
+import type { AusRoute } from '@/lib/aus/facts';
 
 export const AI_CONFIG_KEY = 'ai_assistant';
 export const AI_INDEX_KEY = 'ai_index';
@@ -56,6 +59,12 @@ export interface AiState {
   plan?: { inboundId: string; madeAt: string; kind: 'reply' | 'verdict' | 'book'; steps: PlanStep[] };
   verdict?: Verdict;
   verdictAt?: string;
+  /** Australia leads (21 Dec 2026): James's latest route, when it was set, and the guide images already sent. */
+  ausRoute?: AusRoute;
+  ausRouteAt?: string;
+  ausGuides?: string[];
+  /** CRM notes waiting for the next saveState (21 Dec 2026). */
+  crmNotes?: { at: string; text: string }[];
   /** When the booking link went to them. */
   linkAt?: string;
   /** The call the assistant knows about. */
@@ -88,6 +97,8 @@ export interface AiIndex {
   qualify?: { day: string; queue: { leadId: string; conv: string; phone: string; name: string }[]; sent: number; built: number };
   /** AI phone calls already followed up on WhatsApp: ai_calls id → when. */
   aiCallsDone?: Record<string, string>;
+  /** Oliver's chase requests already taken (lib/planner/act.ts → "oliver_chase"): chat id → request time. */
+  oliverTaken?: Record<string, string>;
 }
 const emptyIndex = (): AiIndex => ({ holds: {}, followUps: {}, activity: [] });
 const ACTIVITY_KEEP = 300;
@@ -144,11 +155,29 @@ export async function loadStates(admin: SupabaseClient, ws: string, conversation
 }
 export async function saveState(admin: SupabaseClient, ws: string, conversationId: string, s: AiState): Promise<void> {
   s.log = s.log.slice(-40);
+  const notes = s.crmNotes;
+  delete s.crmNotes;
   await writeRow(admin, ws, stateKey(conversationId), s);
+  // James's key steps also go on the lead in the CRM, one dated line each.
+  for (const n of notes || []) await agentNoteByConv(admin, ws, conversationId, 'James', n.text, Date.parse(n.at) || Date.now());
 }
+
+/** Which of James's steps become a CRM note, and how they read there. */
+const CRM_NOTE: Record<string, (note: string) => string> = {
+  verdict: (n) => `Verdict: ${n}`,
+  booked: (n) => n,
+  rescheduled: (n) => n,
+  'follow-up': (n) => n,
+  'follow-ups ended': (n) => `Call-booking follow-ups ended. ${n}`,
+  'chase stopped': (n) => n,
+  'handed over': (n) => `Handed the chat to the team: ${n}`,
+  qualify: (n) => n,
+};
 
 /** One line in the chat's own history and in the page's "what it did" list. */
 export function record(idx: AiIndex, s: AiState, e: Omit<ActivityEntry, 'at'>, at: string): void {
   s.log.push({ at, kind: e.kind, note: e.note });
   idx.activity.push({ at, ...e });
+  const crm = CRM_NOTE[e.kind];
+  if (crm && e.note) (s.crmNotes ??= []).push({ at, text: crm(e.note) });
 }

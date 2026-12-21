@@ -13,7 +13,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { sendTemplate, type CallLimits } from '@/lib/interakt';
 import { CALL_TIMEOUT_MS, type RunContext } from '@/lib/automation/run-context';
 import { RELAY_BUCKET } from '@/lib/files';
-import { templateHeaderDoc } from '@/lib/template-header';
+import { headerDocAt, templateHeaderDoc } from '@/lib/template-header';
 
 export function firstNameOf(fullName: string | null | undefined): string {
   const n = (fullName || '').trim().split(/\s+/)[0];
@@ -36,6 +36,8 @@ export async function sendTemplateToLead(
     lead: { full_name?: string | null; visa_type?: string | null };
     /** Exact values for {{1}}, {{2}}…, when the template's variables are not the usual name / visa. */
     values?: string[];
+    /** Send this file as the header PDF instead of the template's own (shared asset folders only). */
+    headerPath?: string;
   },
   /** The automation run, when called from one: bounds the provider call and caches wording. */
   ctx?: RunContext,
@@ -71,7 +73,8 @@ export async function sendTemplateToLead(
 
   // A template approved with a PDF header (gtv_e1) cannot go without its file:
   // send a short-lived link to the one in Files → template headers.
-  const headerDoc = await templateHeaderDoc(admin, RELAY_BUCKET, templateName);
+  const headerDoc = (args.headerPath ? await headerDocAt(admin, RELAY_BUCKET, args.headerPath) : null)
+    ?? await templateHeaderDoc(admin, RELAY_BUCKET, templateName);
   let header: { headerValues?: string[]; fileName?: string } = {};
   if (headerDoc) {
     const { data: signed } = await admin.storage.from(RELAY_BUCKET).createSignedUrl(headerDoc.path, 3600);
