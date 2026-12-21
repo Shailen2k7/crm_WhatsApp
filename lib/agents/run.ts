@@ -61,11 +61,6 @@ export async function runAgents(opts: { admin: Admin; durable: Admin; ctx: RunCo
           report.riya = { handed: r.done.length, refused: Object.keys(r.refused).length };
         }
       }
-      // OLIVER: his due steps, carried out by the teammate who does each (lib/planner/act.ts).
-      if (opts.only !== 'nurture_build' && ctx.hasTime()) {
-        try { report.oliver = await runOliver({ admin, durable, ctx, ws, now, store, rules, followUps }); }
-        catch (e) { report.oliver = { error: e instanceof Error ? e.message : 'failed' }; }
-      }
       // LUCY · the Australia journey after James's check (lib/aus/journey.ts). Australia leads only.
       if (opts.only !== 'nurture_build' && ctx.hasTime()) {
         try { report.australia = await runAustralia({ admin, durable, ctx, ws, now, store, rules, followUps }); }
@@ -75,6 +70,13 @@ export async function runAgents(opts: { admin: Admin; durable: Admin; ctx: RunCo
         if (opts.only === 'nurture_build') store.nurture = undefined;
         const n = await runNurture({ admin, durable, ctx, ws, now, store, rules, followUps, force: opts.only === 'nurture_build' });
         report.nurture = n;
+      }
+      // OLIVER last (21 Dec 2026): he has the most to get through (1,000+ due steps), so he
+      // takes whatever time is left and can never crowd out Lucy or Emily.
+      // His due steps are carried out by the teammate who does each (lib/planner/act.ts).
+      if (opts.only !== 'nurture_build' && ctx.hasTime()) {
+        try { report.oliver = await runOliver({ admin, durable, ctx, ws, now, store, rules, followUps }); }
+        catch (e) { report.oliver = { error: e instanceof Error ? e.message : 'failed' }; }
       }
     }
   } finally {
