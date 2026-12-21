@@ -94,7 +94,7 @@ export async function fetchMetaTemplates(): Promise<
   const token = process.env.META_ACCESS_TOKEN;
   if (!token) return { ok: false, error: 'META_ACCESS_TOKEN is not set.' };
 
-  let wabaId = process.env.META_WABA_ID || '3091469484396598';
+  let wabaId = process.env.META_WABA_ID || '1544856956592094';
   if (!wabaId) {
     const found = await discoverWabaId(token);
     if (!found.ok) return { ok: false, error: found.error };

@@ -25,7 +25,7 @@ export function phoneNumberId(): string {
 }
 /** WhatsApp Business Account of that number (business "mymigrizo"). */
 export function wabaId(): string {
-  return process.env.META_WABA_ID || '3091469484396598';
+  return process.env.META_WABA_ID || '1544856956592094';
 }
 function token(): string | null {
   return process.env.META_ACCESS_TOKEN || null;
