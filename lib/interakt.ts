@@ -20,6 +20,8 @@
 // =============================================================================
 
 import { linkedSignal } from '@/lib/automation/signals';
+import { providerFor, metaReady } from '@/lib/whatsapp-provider';
+import { metaSendTemplate, metaSendText, metaSendMedia } from '@/lib/meta-wa';
 const BASE = 'https://api.interakt.ai/v1/public';
 
 export interface SendResult {
@@ -91,8 +93,9 @@ function apiKey(): string | null {
   return process.env.INTERAKT_API_KEY || null;
 }
 
+/** True when at least one provider can send (Interakt key, or Meta token). */
 export function isConfigured(): boolean {
-  return !!apiKey();
+  return !!apiKey() || metaReady();
 }
 
 /**
@@ -193,7 +196,7 @@ async function post(path: string, body: unknown, limits?: CallLimits): Promise<S
 }
 
 /** Approved template — the only legal way to open or reopen a conversation. */
-export async function sendTemplate(opts: {
+async function interaktSendTemplate(opts: {
   phoneE164: string;
   templateName: string;
   languageCode?: string;
@@ -231,7 +234,7 @@ export async function sendTemplate(opts: {
  * agent AND stored on the message row (error_code / error_detail), so the fix
  * is a one-line change here rather than a debugging session.
  */
-export async function sendText(opts: {
+async function interaktSendText(opts: {
   phoneE164: string;
   message: string;
   callbackData?: string;
@@ -255,7 +258,7 @@ export async function sendText(opts: {
  * reachable from their servers: we hand them a time-limited SIGNED url to our
  * private bucket, never a permanent public one.
  */
-export async function sendMedia(opts: {
+async function interaktSendMedia(opts: {
   phoneE164: string;
   mediaUrl: string;
   mediaType: 'image' | 'document' | 'audio' | 'video';
@@ -283,39 +286,33 @@ export async function sendMedia(opts: {
   }, opts.limits);
 }
 
+// --- the sends everyone calls ------------------------------------------------
+// Each one asks lib/whatsapp-provider which way this phone goes right now:
+// Interakt (as always) or Meta directly. Same arguments, same result.
+
+type TemplateArgs = Parameters<typeof interaktSendTemplate>[0];
+type TextArgs = Parameters<typeof interaktSendText>[0];
+type MediaArgs = Parameters<typeof interaktSendMedia>[0];
+
+/** Approved template — the only legal way to open or reopen a conversation. */
+export async function sendTemplate(opts: TemplateArgs): Promise<SendResult> {
+  return (await providerFor(opts.phoneE164)) === 'meta' ? metaSendTemplate(opts) : interaktSendTemplate(opts);
+}
+
+/** Free-form session message. Legal only inside the 24-hour window. */
+export async function sendText(opts: TextArgs): Promise<SendResult> {
+  return (await providerFor(opts.phoneE164)) === 'meta' ? metaSendText(opts) : interaktSendText(opts);
+}
+
+/** Media message — image, document, audio or video, inside the 24-hour window. */
+export async function sendMedia(opts: MediaArgs): Promise<SendResult> {
+  return (await providerFor(opts.phoneE164)) === 'meta' ? metaSendMedia(opts) : interaktSendMedia(opts);
+}
+
 // --- the 24-hour window ------------------------------------------------------
-
-export const WINDOW_MS = 24 * 60 * 60 * 1000;
-
-export interface WindowState {
-  open: boolean;
-  expiresAt: string | null;
-  msLeft: number;
-}
-
-/** Derived from the last inbound message, never stored — it cannot go stale. */
-export function windowState(lastInboundAt: string | null | undefined): WindowState {
-  if (!lastInboundAt) return { open: false, expiresAt: null, msLeft: 0 };
-  const started = new Date(lastInboundAt).getTime();
-  if (Number.isNaN(started)) return { open: false, expiresAt: null, msLeft: 0 };
-  const expires = started + WINDOW_MS;
-  const msLeft = expires - Date.now();
-  return {
-    open: msLeft > 0,
-    expiresAt: new Date(expires).toISOString(),
-    msLeft: Math.max(0, msLeft),
-  };
-}
-
-/** "6h 12m left" — the countdown shown in the composer. */
-export function formatWindow(msLeft: number): string {
-  if (msLeft <= 0) return 'closed';
-  const mins = Math.floor(msLeft / 60000);
-  const h = Math.floor(mins / 60);
-  const m = mins % 60;
-  if (h > 0) return `${h}h ${m}m left`;
-  return `${m}m left`;
-}
+// Lives in lib/wa-window.ts (the chat screen imports it there); re-exported so
+// the server code that imports it from here keeps working.
+export { WINDOW_MS, windowState, formatWindow, type WindowState } from '@/lib/wa-window';
 
 // --- webhook payload ---------------------------------------------------------
 

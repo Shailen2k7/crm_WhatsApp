@@ -6,6 +6,7 @@ import { LogOut, Moon, Sun, RefreshCw } from 'lucide-react';
 import type { RelayUser, Workspace } from '@/lib/types';
 import { NotificationPanel } from './notification-panel';
 import { AutomationCenter } from './automation-center';
+import { ProviderCard } from './provider-card';
 
 /**
  * Phase 1 settings double as a diagnostics page: whether the shared database is
@@ -154,6 +155,8 @@ export function SettingsPanel({
             </button>
           </div>
         </Card>
+
+        <ProviderCard isAdmin={role === 'admin'} />
 
         {/* Answers "why are my ticks not blue?" without anyone reading logs:
             if Interakt never sends a read event, no UI can show a read tick. */}

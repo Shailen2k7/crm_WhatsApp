@@ -13,7 +13,7 @@ import { AiChatPill } from './ai-panel';
 import { OwnerTag } from './team-panel';
 import { initialsOf, avatarTint, formatPhone } from '@/lib/phone';
 import type { Contact } from '@/lib/contacts';
-import { windowState, formatWindow } from '@/lib/interakt';
+import { windowState, formatWindow } from '@/lib/wa-window';
 import { ecosystemStateFrom, ECOSYSTEM_CODE } from '@/lib/automation/ecosystem';
 import type { RelayMessage, QuickReply, RelayTemplate } from '@/lib/messages';
 import { LayoutTemplate } from 'lucide-react';

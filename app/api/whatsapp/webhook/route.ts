@@ -26,6 +26,7 @@ import { RELAY_BUCKET, MAX_UPLOAD_BYTES, mediaPath, safeFilename, mimeFor, prese
 import { linkOrCreateLead } from '@/lib/lead-link';
 import { captureCvFromDocument } from '@/lib/cv-capture';
 import { createHmac, timingSafeEqual } from 'crypto';
+import { providerFor } from '@/lib/whatsapp-provider';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 export const runtime = 'nodejs';
@@ -228,7 +229,10 @@ export async function POST(req: Request) {
       // side with the best text we can find — the payload's own text if it
       // carries one, else the template's wording from our library — never a
       // bracketed placeholder.
-      if (!matched && status === 'sent' && customer?.channel_phone_number) {
+      // When this phone is on Meta, Interakt is only echoing OUR Meta sends —
+      // the Meta webhook already has them. Storing them here would duplicate.
+      const onMeta = !matched && (await providerFor(toE164(customer?.channel_phone_number))) === 'meta';
+      if (!matched && !onMeta && status === 'sent' && customer?.channel_phone_number) {
         const phoneE164 = toE164(customer.channel_phone_number);
         const { data: ws0 } = await admin.from('workspaces').select('id').order('created_at', { ascending: true }).limit(1).maybeSingle();
         if (phoneE164 && ws0) {
@@ -272,6 +276,13 @@ export async function POST(req: Request) {
     if (eventType === 'message_received') {
       const phoneE164 = toE164(customer?.channel_phone_number);
       if (!phoneE164) return NextResponse.json({ ok: true, ignored: 'no_phone' });
+
+      // This phone is on Meta directly: the Meta webhook stores its messages.
+      // Storing them here as well would show every message twice.
+      if ((await providerFor(phoneE164)) === 'meta') {
+        await logAttempt({ ok: true, reason: auth.how, eventType, sigPresent: !!sig, phone: customer?.channel_phone_number, handled: 'meta_handles' });
+        return NextResponse.json({ ok: true, ignored: 'meta_handles' });
+      }
 
       const { data: ws } = await admin
         .from('workspaces')
