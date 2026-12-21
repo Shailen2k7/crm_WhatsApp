@@ -28,7 +28,7 @@ interface Board {
 }
 
 /** One colour per teammate, readable in light and dark. */
-const HUE: Record<string, number> = { Oliver: 222, Riya: 330, James: 168, George: 28, Harriet: 268, Emily: 345, Arthur: 200, Lucy: 142, Shailen: 45, Team: 200, 'Booking page': 210 };
+const HUE: Record<string, number> = { Oliver: 222, Riya: 330, James: 168, George: 28, Harriet: 268, Emily: 345, Arthur: 200, Lucy: 142, Charlotte: 300, Shailen: 45, Team: 200, 'Booking page': 210 };
 const tint = (name: string) => ({ background: `hsla(${HUE[name] ?? 210}, 70%, 50%, .16)`, color: `hsl(${HUE[name] ?? 210}, 68%, 56%)` });
 const clock = (iso: string) => (iso ? new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(iso)) : '');
 

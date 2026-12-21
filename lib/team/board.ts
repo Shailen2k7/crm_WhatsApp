@@ -117,14 +117,14 @@ export async function buildBoard(admin: SupabaseClient, ws: string, now: number)
     else if (a.kind === 'handoff' || a.kind === 'alerted') channel.push({ at: a.at, from: 'James', to: 'Shailen', text: `${first(a.name)}: ${short(a.note, 150)}`, leadId });
     else channel.push({ at: a.at, from: 'James', text: `${first(a.name)}: ${short(a.note, 150)}`, leadId });
   }
-  const agentFrom: Record<string, string> = { showup: 'George', aftercall: 'George', nurture: 'Emily', coach: 'Arthur' };
+  const agentFrom: Record<string, string> = { showup: 'George', aftercall: 'George', nurture: 'Emily', coach: 'Arthur', screener: 'Charlotte' };
   for (const a of agents.activity.filter((x) => isToday(x.at) && x.agent !== 'coach')) channel.push({ at: a.at, from: agentFrom[a.agent] || a.agent, text: `${first(a.name)}: ${short(a.note, 150)}`, leadId: a.leadId });
   const coach = agents.coach[agents.coach.length - 1] || null;
   if (coach && ms(coach.at) >= now - 30 * 3_600_000) {
     channel.push({ at: coach.at, from: 'Arthur', to: 'Team', text: coach.headline });
     coach.focus.forEach((f, i) => channel.push({ at: new Date(ms(coach.at) - (i + 1)).toISOString(), from: 'Arthur', to: i === 0 ? 'Oliver' : 'Team', text: `Priority ${i + 1}: ${f}` }));
   }
-  for (const t of agents.todo.filter((x) => isToday(x.at))) channel.push({ at: t.at, from: 'George', to: 'Shailen', text: t.what, leadId: t.leadId });
+  for (const t of agents.todo.filter((x) => isToday(x.at))) channel.push({ at: t.at, from: t.by === 'charlotte' ? 'Charlotte' : 'George', to: 'Shailen', text: t.what, leadId: t.leadId });
   for (const s of sent.filter((x) => AUS_KEYS.includes(x.automation_key))) channel.push({ at: s.sent_at, from: 'Lucy', text: `Sent ${s.detail || s.automation_key} to ${first(nameOf.get(s.lead_id || '') || 'an Australia lead')}.`, leadId: s.lead_id });
   for (const m of meets.filter((x) => isToday(x.created_at) && x.source === 'booking_page')) channel.push({ at: m.created_at, from: 'Booking page', to: 'George', text: `${first(m.client_name)} booked ${fmtSlot(m.starts_at)}.`, leadId: m.lead_id });
   channel.sort((a, b) => b.at.localeCompare(a.at));
@@ -146,6 +146,13 @@ export async function buildBoard(admin: SupabaseClient, ws: string, now: number)
   const harrietToday = sent.filter((s) => s.automation_key === 'qualifier').length;
   const lucyToday = sent.filter((s) => AUS_KEYS.includes(s.automation_key)).length;
   const lucyOn = AUS_KEYS.some((k) => on.get(k));
+  const screenOn = !!rules.get(RULE.screener)?.enabled;
+  const screens = Object.values(agents.screen || {}).filter((e) => ms(e.startsAt) >= now - 3_600_000).sort((a, b) => ms(a.startsAt) - ms(b.startsAt));
+  const screenWhat = (e: NonNullable<typeof agents.screen>[string]) => e.cancelled ? `cancelled: ${e.decided?.reason || ''}`
+    : e.decided ? `${e.decided.shadow ? 'would ' : ''}${e.decided.decision === 'keep' ? 'keep' : e.decided.decision === 'cancel' ? 'cancel' : 'ask you'}: ${e.decided.reason}`
+    : e.reminded || e.shadowRemind ? `${e.shadowRemind && !e.reminded ? 'would remind' : 'reminded'}, waiting for LinkedIn`
+    : e.asked || e.shadowAsk ? `${e.shadowAsk && !e.asked ? 'would ask' : 'asked'} for LinkedIn, waiting`
+    : e.note || 'profile on file, checks 3 hours before';
   const up = (upcoming.data || []) as { id: string; lead_id: string | null; client_name: string | null; starts_at: string }[];
 
   const cards: Record<AgentId, { on: boolean; now: string; stat: string; done: Line[]; next: Line[]; note?: string }> = {
@@ -203,6 +210,13 @@ export async function buildBoard(admin: SupabaseClient, ws: string, now: number)
       done: coach ? [{ at: coach.at, text: coach.headline }, ...coach.wins.slice(0, 2).map((w) => ({ at: coach.at, text: `Worked: ${short(w, 110)}` }))] : [],
       next: coach ? coach.focus.slice(0, 3).map((f) => ({ at: coach.at, text: short(f, 130) })) : [{ at: '', text: 'First report tonight after 8pm' }],
     },
+    charlotte: {
+      on: screenOn && !agents.screenRun?.shadow,
+      now: !screenOn ? 'Off · trial mode, shows what it would do' : agents.screenRun?.shadow ? `On, waiting: ${agents.screenRun.skipped[0] || 'templates sc1, sc2, sc3'}` : `${screens.filter((e) => !e.decided && !e.cancelled).length} booked calls being checked`,
+      stat: `${screens.filter((e) => e.cancelled && isToday(e.cancelled)).length} cancelled today · ${screens.filter((e) => e.decided?.decision === 'keep').length} kept`,
+      done: done('Charlotte'),
+      next: screens.filter((e) => !e.cancelled).slice(0, 6).map((e) => ({ at: e.startsAt, text: `${first(e.name)} (${e.campaign}), call ${fmtSlot(e.startsAt)} — ${short(screenWhat(e), 110)}`, leadId: e.leadId })),
+    },
     lucy: {
       on: lucyOn,
       now: lucyOn ? `${ausActive.count || 0} Australia leads in the follow-ups` : 'Off',
@@ -219,7 +233,7 @@ export async function buildBoard(admin: SupabaseClient, ws: string, now: number)
   const doneToday = channel.filter((m) => isToday(m.at) && m.from !== 'Oliver' && m.from !== 'Arthur').length;
   const doing = queued.length + (agents.lineup?.showup.length || 0) + (agents.nurture?.day === istDay(now) ? agents.nurture.queue.length : 0) + (idx.qualify?.day === istDay(now) ? idx.qualify.queue.length : 0);
   const needs: { name: string; what: string; leadId: string | null; from: string; at: string; meetingId?: string; conv?: string; canReply?: boolean }[] = [
-    ...agents.todo.slice().reverse().map((t) => ({ name: t.name, what: t.what, leadId: t.leadId, from: 'George', at: t.at, meetingId: t.meetingId })),
+    ...agents.todo.slice().reverse().map((t) => ({ name: t.name, what: t.what, leadId: t.leadId, from: t.by === 'charlotte' ? 'Charlotte' : 'George', at: t.at, meetingId: t.meetingId })),
     ...holds.map(([conv, h]) => ({ name: h.name, what: short(h.reason, 160), leadId: convLead.get(conv) || null, from: 'James', at: h.at, conv })),
     ...forAgent('shailen').filter((d) => d.priority === 'high').slice(0, 15).map((d) => ({ name: d.name, what: short(d.reason, 160), leadId: d.leadId, from: 'Oliver', at: d.at })),
   ];

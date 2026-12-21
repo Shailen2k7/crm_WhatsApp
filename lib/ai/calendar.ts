@@ -2,9 +2,9 @@
 // SHAILEN'S CALENDAR, as the assistant sees it (Shailen's rules, 4 Dec 2026).
 // -----------------------------------------------------------------------------
 // The assistant no longer offers times first: it asks the customer when suits
-// them, then checks this. A customer's time can be any quarter hour inside
-// Shailen's working hours, at least an hour ahead, and may run up to 15 minutes
-// into ONE other call (a call at 1:00 PM still allows 12:45 PM or 1:15 PM).
+// them, then checks this. A customer's time must be on the hour or half hour
+// inside Shailen's working hours, at least an hour ahead, and never overlap
+// another call (Shailen, 21 Dec 2026; replaces the 4 Dec 15-minute rule).
 //
 // It reads the same settings the CRM booking page uses (scheduler_members,
 // scheduler_date_overrides, meetings) straight from the shared database, and
@@ -13,8 +13,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { computeSlots, type WorkingHours } from './slots';
 
-export const STEP_MINUTES = 15;
-export const OVERLAP_MINUTES = 15;
+export const STEP_MINUTES = 30;
+export const OVERLAP_MINUTES = 0;
 const DAYS_AHEAD = 8;
 
 export interface MemberRow {

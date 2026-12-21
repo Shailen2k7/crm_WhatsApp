@@ -24,9 +24,9 @@ export const AGENTS_LOCK_KEY = 'agents_lock';
 export const CROSS_ENGINE_GAP_MS = 20 * HOUR;
 export const CLOSED_STAGES = new Set(['won', 'invoice_sent', 'junk', 'lost']);
 
-export const RULE = { noShow: 'agent_noshow', afterCall: 'agent_aftercall', nurture: 'agent_nurture' } as const;
+export const RULE = { noShow: 'agent_noshow', afterCall: 'agent_aftercall', nurture: 'agent_nurture', screener: 'agent_screener' } as const;
 export type AgentRuleKey = (typeof RULE)[keyof typeof RULE];
-export const AGENT_RULE_KEYS: AgentRuleKey[] = [RULE.noShow, RULE.afterCall, RULE.nurture];
+export const AGENT_RULE_KEYS: AgentRuleKey[] = [RULE.noShow, RULE.afterCall, RULE.nurture, RULE.screener];
 
 export const ms = (iso: string | null | undefined) => (iso ? new Date(iso).getTime() : 0);
 export const istDay = (now: number) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(now));
@@ -39,9 +39,9 @@ export const ago = (iso: string | null | undefined, now: number) => {
 };
 
 // ---- the store ------------------------------------------------------------------
-export interface AgentActivity { at: string; agent: 'showup' | 'aftercall' | 'nurture' | 'coach'; name: string; conv: string | null; leadId: string | null; note: string }
+export interface AgentActivity { at: string; agent: 'showup' | 'aftercall' | 'nurture' | 'coach' | 'screener'; name: string; conv: string | null; leadId: string | null; note: string }
 export interface NoteRead { kind: 'follow_up' | 'callback' | 'stop'; todo: string; why: string; at: string }
-export interface TodoItem { leadId: string; conv: string | null; name: string; what: string; due: string | null; meetingId: string; at: string }
+export interface TodoItem { leadId: string; conv: string | null; name: string; what: string; due: string | null; meetingId: string; at: string; by?: 'charlotte' }
 export interface NurtureItem { leadId: string; conv: string; phone: string; name: string; template: string; reason: string }
 export interface CoachReport {
   at: string; day: string;
@@ -71,6 +71,10 @@ export interface AgentsStore {
   /** What George has lined up, refreshed every run, for the Team page. */
   lineup?: { at: string; showup: { name: string; what: string; leadId: string }[] };
   usage?: { day: string; calls: number; input: number; output: number; cached: number };
+  /** Charlotte's call screening, by meeting id (lib/agents/screener.ts). */
+  screen?: Record<string, import('./screener').ScreenEntry>;
+  /** Charlotte's last run, for the Team page. */
+  screenRun?: { at: string; shadow: boolean; checked: number; skipped: string[] };
 }
 const emptyStore = (): AgentsStore => ({ notes: {}, todo: [], coach: [], activity: [] });
 

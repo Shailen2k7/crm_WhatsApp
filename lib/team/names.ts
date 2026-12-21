@@ -1,8 +1,8 @@
 // =============================================================================
-// THE TEAM — the eight agents and their names (Shailen, 16 Dec 2026).
+// THE TEAM — the nine agents (Charlotte joined 21 Dec 2026) and their names (Shailen, 16 Dec 2026).
 // Names are for the team's own screens only; customers see Migrizo / Shailen.
 // =============================================================================
-export type AgentId = 'oliver' | 'riya' | 'james' | 'george' | 'harriet' | 'emily' | 'arthur' | 'lucy';
+export type AgentId = 'oliver' | 'riya' | 'james' | 'george' | 'harriet' | 'emily' | 'arthur' | 'lucy' | 'charlotte';
 export const AGENTS: { id: AgentId; name: string; role: string; does: string }[] = [
   { id: 'oliver', name: 'Oliver', role: 'Manager · planner', does: 'Decides the next step for every lead and hands out the work.' },
   { id: 'riya', name: 'Riya', role: 'Voice caller', does: 'Phones leads on Indian numbers and books calls with Shailen.' },
@@ -12,6 +12,7 @@ export const AGENTS: { id: AgentId; name: string; role: string; does: string }[]
   { id: 'emily', name: 'Emily', role: 'Nurture', does: 'Keeps quiet eligible leads warm, one useful message every 14 days.' },
   { id: 'arthur', name: 'Arthur', role: 'Coach · team lead', does: 'Reviews the results every evening and sets the priorities.' },
   { id: 'lucy', name: 'Lucy', role: 'Australia leads', does: 'First message and follow-ups for Australian PR leads.' },
+  { id: 'charlotte', name: 'Charlotte', role: 'Call screener', does: 'Checks every self-booked call: asks for LinkedIn first, cancels calls with no profile or no fit.' },
 ];
 export const AGENT_NAME: Record<AgentId, string> = Object.fromEntries(AGENTS.map((a) => [a.id, a.name])) as Record<AgentId, string>;
 /** Who does each kind of step Oliver decides. */

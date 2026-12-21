@@ -1,7 +1,7 @@
 // =============================================================================
 // THE AGENTS RUN — every 5 minutes (netlify/functions/agents.mts).
 // Coach (once a day, after 8pm IST, alone in its run) · otherwise the
-// Show-up & After-call agent, then the Nurture agent. Each only sends when its
+// Call screener (Charlotte), the Show-up & After-call agent, then the Nurture agent. Each only sends when its
 // switch (relay_automations agent_noshow / agent_aftercall / agent_nurture) is ON.
 // =============================================================================
 import type { RunContext } from '@/lib/automation/run-context';
@@ -9,6 +9,7 @@ import { loadIndex } from '@/lib/ai/store';
 import { loadAgents, saveAgents, loadRules, RULE, istDay, istHour, type Admin } from './common';
 import { runShowup } from './showup';
 import { runNurture } from './nurture';
+import { runScreener } from './screener';
 import { coachDue, runCoach } from './coach';
 import { loadSummary } from '@/lib/planner/planner';
 import { handToRiya, riyaAuto, type RiyaAsk } from '@/lib/team/riya';
@@ -32,7 +33,15 @@ export async function runAgents(opts: { admin: Admin; durable: Admin; ctx: RunCo
       report.nurture = n;
     } else {
       const followUps = idx.followUps || {};
+      // CHARLOTTE first: a booking made a minute ago should be asked for LinkedIn on this run.
       if (opts.only !== 'nurture_build') {
+        try {
+          const c = await runScreener({ admin, durable, ctx, ws, now, store, rules });
+          store.screenRun = { at: new Date(now).toISOString(), shadow: c.shadow, checked: c.checked, skipped: c.skipped.slice(0, 5) };
+          report.screener = c;
+        } catch (e) { report.screener = { error: e instanceof Error ? e.message : 'failed' }; }
+      }
+      if (opts.only !== 'nurture_build' && ctx.hasTime()) {
         const s = await runShowup({ admin, durable, ctx, ws, now, store, rules, followUps });
         report.showup = { sent: s.sent, planned: s.planned.length, skipped: s.skipped.slice(0, 10) };
       }

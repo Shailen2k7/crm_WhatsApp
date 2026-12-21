@@ -90,6 +90,10 @@ export function AgentsSection({ onOpenChat }: { onOpenChat: (key: string) => voi
         {sw('agent_aftercall', 'After-call follow-up', `Held GTV calls of the last 30 days: Claude reads the call notes first (${num(d.notesRead)} read) — junk, not interested or another visa get nothing, promised callbacks become your to-dos. Then gf1 two days after the chat goes quiet, gf2 three days later, gf3 five days after that.`)}
       </SectionCard>
 
+      <SectionCard title="Charlotte · call screener" hint="Checks every call people book themselves on your booking page. Never touches anyone rated eligible or highly eligible, spotlight leads, leads with a team comment, calls booked by James or Riya, or anyone who already had a call with you.">
+        {sw('agent_screener', 'Call screener', 'No CV or LinkedIn: sc1 asks for LinkedIn right after the booking, sc2 reminds 6 hours before. 3 hours before the call Claude decides with the campaign (GTV, Innovator Founder or Australian PR): keep, cancel (no profile, rated not eligible, wants a sponsored job or another visa; sc3 is sent) or ask you. Off = trial mode: it shows on the Team page what it would do and sends nothing. It waits for templates sc1, sc2 and sc3.')}
+      </SectionCard>
+
       <SectionCard title="Emily · nurture" hint="Eligible and highly eligible GTV leads who went quiet for 14+ days after their chases ended: one message every 14 days, at most 8, chosen by Claude for that person from the nurture templates they have never had, favouring the ones that get replies. Replaces the old Hot & Spotlight nurture and Cold chase (keep those off).">
         {sw('agent_nurture', 'Nurture', d.nurture ? `Today: ${num(d.nurture.built)} picked, ${num(d.nurture.sent)} sent, ${num(d.nurture.left)} to go.` : 'The day’s list is made from 10am when it is on.')}
         {d.nurture?.sample?.length ? (

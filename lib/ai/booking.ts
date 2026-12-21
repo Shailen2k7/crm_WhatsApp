@@ -3,7 +3,7 @@
 // use (crm.migrizo.com/book/<slug>), through that page's own endpoints. So a
 // call it books is a normal CRM meeting: same email invite, same reminders. It
 // never writes to the meetings table itself. Since 4 Dec 2026 it books at the
-// customer's own time on a 15-minute grid (signed, see calendar.ts).
+// customer's own time on the 30-minute grid (signed, see calendar.ts).
 // =============================================================================
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { createHmac } from 'crypto';
@@ -77,8 +77,8 @@ export function matchSlot(list: SlotList, named: string): string | null {
 
 /**
  * Times the assistant may book, from Shailen's own calendar settings (see
- * calendar.ts): any quarter hour in his working hours, at least an hour ahead,
- * up to 15 minutes into one other call.
+ * calendar.ts): any :00 or :30 time in his working hours, at least an hour ahead,
+ * never into another call (30-minute grid since 21 Dec 2026).
  */
 export async function freeSlots(admin: SupabaseClient, slug: string, phoneE164: string, now: number): Promise<SlotList> {
   try {
@@ -93,7 +93,7 @@ export async function freeSlots(admin: SupabaseClient, slug: string, phoneE164: 
   }
 }
 
-/** Signs a booking so the CRM allows the assistant's 15-minute grid (see the CRM's assistant-pass.ts). */
+/** Signs a booking so the CRM allows the assistant's booking at the customer's time (see the CRM's assistant-pass.ts). */
 function sign(parts: string[]): string {
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
   return createHmac('sha256', key).update(['migrizo-assistant-booking', ...parts].join('|')).digest('hex');

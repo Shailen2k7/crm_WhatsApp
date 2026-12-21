@@ -1,5 +1,6 @@
 // =============================================================================
-// NETLIFY SCHEDULED FUNCTION — T1 (first message to new leads), every 5 minutes.
+// NETLIFY SCHEDULED FUNCTION — T1 (first message to new leads), every minute
+// (every 5 minutes until 21 Dec 2026: a lead could wait 5 minutes for us).
 // -----------------------------------------------------------------------------
 // The ONLY automation in the app (since 1 Oct 2026): the first message to each
 // fresh lead in the CRM. No follow-ups, no meeting messages, no campaigns —
@@ -60,5 +61,5 @@ export default async (): Promise<Response> => {
 };
 
 export const config = {
-  schedule: '*/5 * * * *',
+  schedule: '* * * * *',
 };

@@ -182,6 +182,11 @@ export function buildPrompt(ctx: ChatContext): Anthropic.Beta.BetaContentBlockPa
     (() => { const q = quickAnswer(ctx.messages); return q.askedAt ? `Quick profile questions (qq1) sent ${stamp(q.askedAt)}: ${q.answered ? 'they answered (see the chat), so their answer is their profile' : 'no answer yet'}.` : ''; })(),
     `Booking link already sent: ${ctx.messages.some((m) => m.direction === 'out' && /crm\.migrizo\.com\/book/.test(m.body || '')) ? 'yes' : 'no'}.`,
     `Call booked: ${upcoming.length ? upcoming.map((m) => describeSlot(m.starts_at, ctx.phoneE164)).join('; ') : 'none'}.`,
+    // Charlotte's rule (Shailen, 21 Dec 2026): a booked call needs their profile first.
+    upcoming.length && !['eligible', 'highly_eligible'].includes(lead?.eligibility || '') && !already && !ctx.files.length
+      && !ctx.messages.some((m) => m.direction === 'in' && /linkedin\.com\/(in|pub)\//i.test(m.body || ''))
+      ? 'Their booked call needs their profile first (Shailen\'s rule): their LinkedIn profile is required to keep the call. If they cannot share LinkedIn or a CV, ask their industry, current job role and years of experience; that is enough. Never cancel or move the call yourself: the team decides 3 hours before the call.'
+      : '',
     `Calls already held: ${held.length ? held.map((m) => describeSlot(m.starts_at, ctx.phoneE164)).join('; ') : 'none'}.`,
     missed.length ? `Calls they missed: ${missed.map((m) => describeSlot(m.starts_at, ctx.phoneE164)).join('; ')}.` : '',
     state.slotTaken ? `${describeSlot(state.slotTaken, ctx.phoneE164)} was taken by someone else a moment ago: tell them, and offer the two free times nearest to it.` : '',
@@ -190,7 +195,7 @@ export function buildPrompt(ctx: ChatContext): Anthropic.Beta.BetaContentBlockPa
   const slotText = slots.error
     ? 'The calendar could not be read just now. Do not book; ask which day and time suits them, and say you will confirm shortly.'
     : slots.slots.length
-      ? `Any quarter hour (:00, :15, :30, :45) inside these ranges can be booked; nothing outside them can.\n${slots.text}`
+      ? `Only :00 and :30 start times inside these ranges can be booked (never :15 or :45); nothing outside them can.\n${slots.text}`
       : 'Nothing is free in the next few days. Share the booking link instead.';
 
   const blocks: Anthropic.Beta.BetaContentBlockParam[] = [];
@@ -366,7 +371,7 @@ export function checkDecision(d: Decision, ctx: ChatContext): Checked {
   const first = firstName(ctx.lead?.full_name);
   const instead = (text: string, why: string): Checked => ({ kind: 'reply', messages: [text], note: `${why} ${note}`.trim().slice(0, 300), alert });
   const reviewCall = () => instead(
-    `Thank you${first ? `, ${first}` : ''}. Your profile needs a closer look, so Shailen will review it with you personally on a free 30-minute call. What day and time suits you?`,
+    `Thank you${first ? `, ${first}` : ''}. Shailen would like to go through your profile with you on a free call. What day and time suits you?`,
     'A verdict here would be a guess or was already given: offered a profile-review call instead.');
 
   if (d.action === 'reply') {
