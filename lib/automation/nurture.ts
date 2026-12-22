@@ -60,7 +60,7 @@ export const NURTURE_SETTLE = {
 } as const;
 
 /** Stages that end the series for good (a human closed the file). */
-const OVER_STAGES = new Set(['won', 'lost', 'junk', 'retired']);
+const OVER_STAGES = new Set(['won', 'lost', 'junk', 'retired', 'invoice_sent']);
 
 export interface NurtureHistRow {
   id: string;

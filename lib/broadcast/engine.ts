@@ -391,6 +391,7 @@ export async function runBroadcasts(opts: {
       if (!claimed?.length) { done--; return; }
 
       const result = await sendBroadcastMessage(durable, {
+        cache: ctx.cache,
         workspaceId: c.workspace_id, conversationId, phoneE164: p.phone_e164,
         templateName: c.template_name, language: c.template_language, body: meta.body,
         values: resolveValues(meta.variables, varCount, { full_name: (lead?.full_name || '').trim() || p.full_name, visa_type: lead?.visa_type }),
@@ -406,7 +407,8 @@ export async function runBroadcasts(opts: {
       }
       await durable.from('relay_campaign_recipients')
         .update({ status: 'failed', message_id: result.messageId, error: friendlyFailure(result.code, result.detail) }).eq('id', p.id);
-      line.failed++; streak++;
+      line.failed++;
+      if (result.code !== 'client') streak++;                              // a client skipped on purpose is not a fault
       if (isWalletError(result.detail)) {
         stopReason = 'Interakt balance ran out, so the broadcast paused itself. Recharge the Interakt wallet, then press Resume — the people still waiting are untouched, and “Retry failed” picks up the few that failed.';
       } else if (streak >= FAIL_STREAK_PAUSE) {

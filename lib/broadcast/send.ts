@@ -18,6 +18,7 @@
 //     message failed near my step" as "my step was refused" and would re-send
 //     that step; a broadcast failure is none of their business.
 // =============================================================================
+import { clientBlock } from '@/lib/clients';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { sendTemplate, type CallLimits, type SendResult } from '@/lib/interakt';
 import { RELAY_BUCKET } from '@/lib/files';
@@ -87,6 +88,7 @@ export function friendlyFailure(code: string | null | undefined, detail: string 
   if (/media url is missing for header/i.test(d)) return 'This template needs its file (PDF or image) and none is set up.';
   if (/no approved template found/i.test(d)) return 'Interakt has no approved template with this name.';
   if (/expected number of values/i.test(d)) return 'The template has a different number of blanks than expected — press Refresh on the template list and try again.';
+  if (c === 'client') return 'A paying client: not sent.';
   if (c === 'timeout') return 'Interakt did not answer in time — delivery unknown.';
   return d.replace(/^Please correct the following error - /i, '').slice(0, 200) || 'Could not be sent.';
 }
@@ -120,10 +122,18 @@ export async function sendBroadcastMessage(
     /** Who an on-the-spot failure is filed under (see the header comment). */
     failOwner: string | null;
     limits?: CallLimits;
+    /** Kept for the whole run, so the client list is read once. */
+    cache?: Map<string, unknown>;
   },
 ): Promise<BroadcastSendResult> {
   const { workspaceId: ws, conversationId, phoneE164, language, body, values, header } = args;
   let templateName = args.templateName;
+
+  // A broadcast's list is fixed when it is scheduled; someone may have become a client since.
+  if (!args.sentBy) {
+    const block = await clientBlock(admin, ws, { conversationId, phoneE164 }, args.cache);
+    if (block) return { ok: false, messageId: null, timedOut: false, code: 'client', detail: block };
+  }
 
   const media = !header ? {}
     : header.path

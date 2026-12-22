@@ -2,6 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { createClient } from '@/lib/supabase/server';
+import { clientBlock } from '@/lib/clients';
 import { sendTemplateToLead } from '@/lib/send-template';
 import { sendText, sendMedia, windowState, isConfigured, mediaTypeFrom } from '@/lib/interakt';
 import { toE164 } from '@/lib/phone';
@@ -557,6 +558,9 @@ async function sendQuickReply(
 ): Promise<{ ok: boolean; timedOut: boolean }> {
   if (!shortcut) return { ok: false, timedOut: false };
   const limits = { timeoutMs: CALL_TIMEOUT_MS, signal: ctx.signal };
+
+  // Never to a paying client, whatever rule asked (lib/clients.ts).
+  if (await clientBlock(admin, ws, { conversationId, phoneE164 }, ctx.cache)) return { ok: false, timedOut: false };
 
   type Qr = { body: string | null; attachments: { path: string; name: string; mime: string; size: number }[] | null } | null;
   const cacheKey = `qr:${ws}:${shortcut}`;

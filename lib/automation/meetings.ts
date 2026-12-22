@@ -19,7 +19,7 @@
 //   GTV   only Global Talent Visa calls (Shailen, 28 Nov): the wording is about
 //         the GTV. Innovator Founder Visa leads, people found not eligible for
 //         the GTV, and bookings with no lead in the CRM get nothing.
-//   NEVER anyone who said STOP; a PC1 for a call that was cancelled or has
+//   NEVER a paying client (Shailen, 22 Dec 2026); anyone who said STOP; a PC1 for a call that was cancelled or has
 //         already started; anything inside the rule's quiet hours (it waits).
 //
 // History rows live in relay_automation_sent under the key
@@ -82,6 +82,8 @@ export interface MeetingRow {
   visaType: string | null;
   /** The lead's eligibility (eligible / highly_eligible / not_eligible / others), if any. */
   eligibility: string | null;
+  /** A paying client (lib/clients.ts): the call messages are sales messages, never for them. */
+  client?: boolean;
   suppressed: boolean;
   /** When each call template (pc1 / pc2) last went to this chat, by anyone — the team sends them by hand too. */
   templateSentMs: Record<string, number>;
@@ -117,6 +119,7 @@ export const MEETING_SETTLE = {
   cancelled: 'stopped — the call was cancelled before PC1 went',
   started: 'stopped — the call had already started before PC1 could go',
   already: 'stopped — this message already went to them (by the team or for another call)',
+  client: 'stopped — a paying client: no automatic messages',
   notGtv: 'stopped — not a Global Talent Visa call (PC messages are for GTV only)',
 } as const;
 
@@ -198,6 +201,7 @@ export function planMeetingMessages(input: {
       };
       if (!m.phoneE164) { skipped.push(`${who}: ${MEETING_SETTLE.noPhone}`); continue; }
       if (m.suppressed) { settle(MEETING_SETTLE.optedOut); continue; }
+      if (m.client) { settle(MEETING_SETTLE.client); continue; }
       if (!isGtvCall(m)) { settle(MEETING_SETTLE.notGtv); continue; }
       if (rule.key === MEETING_BOOKED_KEY) {
         if (m.status === 'cancelled') { settle(MEETING_SETTLE.cancelled); continue; }

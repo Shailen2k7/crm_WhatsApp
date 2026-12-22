@@ -6,6 +6,7 @@
 // =============================================================================
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { toE164 } from '@/lib/phone';
+import { isClient, loadClients } from '@/lib/clients';
 import { chunk, inParallel } from './parallel';
 import {
   MEETING_LOOKBACK_MS, MEETING_RULE_KEYS, meetingSentKey,
@@ -66,7 +67,7 @@ export async function loadMeetingFacts(
   const chatByLead = new Map<string, { id: string; phone_e164: string; last_inbound_at: string | null }>();
   const history = new Map<string, MeetingHistRow>();
 
-  const [, , , suppRows] = await Promise.all([
+  const [, , , suppRows, clients] = await Promise.all([
     inParallel(chunk(leadIds, 100), async (ls) => {
       const { data, error } = await admin.from('leads').select('id, full_name, visa_type, phone, eligibility').in('id', ls);
       if (error) throw new Error(`meeting leads: ${error.message}`);
@@ -93,6 +94,7 @@ export async function loadMeetingFacts(
       ? Promise.resolve(opts.suppressed)
       : admin.from('relay_suppressions').select('workspace_id, phone_e164').eq('workspace_id', ws)
         .then(({ data }) => (data || []) as { workspace_id: string; phone_e164: string }[]),
+    loadClients(admin, ws),
   ]);
   const suppressed = new Set(suppRows.filter((s) => s.workspace_id === ws).map((s) => s.phone_e164));
 
@@ -134,6 +136,7 @@ export async function loadMeetingFacts(
       phoneE164: phone, conversationId: conv?.id ?? null,
       name: lead?.full_name || m.client_name, visaType: lead?.visa_type ?? null,
       eligibility: lead?.eligibility ?? null,
+      client: isClient(clients, m.lead_id, phone),
       suppressed: !!phone && suppressed.has(phone),
       templateSentMs: conv ? sentByConv.get(conv.id) ?? {} : {},
     };

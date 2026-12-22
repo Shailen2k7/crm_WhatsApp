@@ -14,6 +14,7 @@ import { sendTemplate, type CallLimits } from '@/lib/interakt';
 import { CALL_TIMEOUT_MS, type RunContext } from '@/lib/automation/run-context';
 import { RELAY_BUCKET } from '@/lib/files';
 import { headerDocAt, templateHeaderDoc } from '@/lib/template-header';
+import { clientBlock } from '@/lib/clients';
 
 export function firstNameOf(fullName: string | null | undefined): string {
   const n = (fullName || '').trim().split(/\s+/)[0];
@@ -44,6 +45,10 @@ export async function sendTemplateToLead(
 ): Promise<{ ok: boolean; messageId: string | null; error: string | null; timedOut: boolean }> {
   const { workspaceId: ws, conversationId, phoneE164, templateName, language, lead } = args;
   const limits: CallLimits | undefined = ctx ? { timeoutMs: CALL_TIMEOUT_MS, signal: ctx.signal } : undefined;
+
+  // Before anything is written or sent: never to a paying client, whatever rule asked.
+  const block = await clientBlock(admin, ws, { conversationId, phoneE164 }, ctx?.cache);
+  if (block) return { ok: false, messageId: null, error: block, timedOut: false };
 
   const candidates = args.values?.length ? args.values : [firstNameOf(lead.full_name), visaLabelOf(lead.visa_type), 'Migrizo'];
   const pad = (n: number) => Array.from({ length: n }, (_, i) => candidates[i] || candidates[0] || 'Migrizo');
