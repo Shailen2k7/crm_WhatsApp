@@ -20,7 +20,7 @@ type AusAnswer = { route: AusRoute | 'none'; guide: 'none' | '189_190' | '190' |
 
 export async function applyAus(
   run: AusRun, conv: { id: string; lead_id: string | null }, state: AiState, lead: LeadFacts | null, name: string,
-  aus: AusAnswer, replySteps: PlanStep[] | null,
+  aus: AusAnswer, replySteps: PlanStep[] | null, other?: string,
 ): Promise<void> {
   const at = new Date(run.now).toISOString();
 
@@ -38,6 +38,10 @@ export async function applyAus(
 
   // 2. The route, when it is new or changed.
   if (aus.route === 'none' || aus.route === state.ausRoute) return;
+  // A wife or husband who fits after the customer did not (22 Dec 2026): the lead is live again.
+  const fits = aus.route === '189_190' || aus.route === '190' || aus.route === '858';
+  const revived = fits && (state.ausRoute === 'not_fit' || !!other);
+  if (revived) { state.noChase = undefined; if (run.idx.chased) delete run.idx.chased[conv.id]; }
   state.ausRoute = aus.route;
   state.ausRouteAt = at;
   const label = AUS_ROUTE_LABEL[aus.route];
@@ -49,6 +53,10 @@ export async function applyAus(
     const tags = ((data as { tags: string[] | null } | null)?.tags || []).filter((t) => !AUS_ALL_ROUTE_TAGS.includes(t));
     const next = [...new Set([...tags, 'australia', AUS_ROUTE_TAGS[aus.route]])];
     await run.durable.from('leads').update({ tags: next }).eq('id', leadId);
+    if (revived && lead?.stage === 'junk') {
+      await run.durable.from('leads').update({ stage: 'cold' }).eq('id', leadId).eq('stage', 'junk');
+      await run.durable.from('activity').insert({ workspace_id: run.ws, user_id: run.aiUser, lead_id: leadId, action: 'moved_stage', meta: { from: 'junk', to: 'cold' } });
+    }
     await run.durable.from('notes').insert({
       workspace_id: run.ws, lead_id: leadId, author_id: null,
       body: `Australia check (James): ${label}.${aus.reason ? ` ${aus.reason}` : ''}`.slice(0, 600),

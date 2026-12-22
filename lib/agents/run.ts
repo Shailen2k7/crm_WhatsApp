@@ -1,7 +1,7 @@
 // =============================================================================
 // THE AGENTS RUN — every 5 minutes (netlify/functions/agents.mts).
 // Coach (once a day, after 8pm IST, alone in its run) · otherwise the
-// Call screener (Charlotte), the Show-up & After-call agent, Riya's hand-overs, Oliver's steps, then the Nurture agent. Each only sends when its
+// Call screener (Charlotte), the Show-up & After-call agent, Riya's hand-overs, then the Nurture agent. Oliver's steps go in his own run (only: 'oliver'). Each only sends when its
 // switch (relay_automations agent_noshow / agent_aftercall / agent_nurture) is ON.
 // =============================================================================
 import type { RunContext } from '@/lib/automation/run-context';
@@ -15,7 +15,7 @@ import { handToRiya, riyaAuto, type RiyaAsk } from '@/lib/team/riya';
 import { runAustralia } from '@/lib/aus/journey';
 import { runOliver } from '@/lib/planner/act';
 
-export async function runAgents(opts: { admin: Admin; durable: Admin; ctx: RunContext; only?: 'coach' | 'nurture_build' }) {
+export async function runAgents(opts: { admin: Admin; durable: Admin; ctx: RunContext; only?: 'coach' | 'nurture_build' | 'oliver' }) {
   const { admin, durable, ctx } = opts;
   const now = Date.now();
   const deadline = now + 21_500;
@@ -25,7 +25,11 @@ export async function runAgents(opts: { admin: Admin; durable: Admin; ctx: RunCo
   const [store, rules, idx] = await Promise.all([loadAgents(admin, ws), loadRules(admin, ws), loadIndex(admin, ws)]);
   const report: Record<string, unknown> = {};
   try {
-    if (opts.only === 'coach' || (!opts.only && coachDue(store, now))) {
+    if (opts.only === 'oliver') {
+      // OLIVER has a run of his own (22 Dec 2026, netlify/functions/oliver.mts). Last in the
+      // shared run, he was left with no time: 179 steps due, none done.
+      report.oliver = await runOliver({ admin, durable, ctx, ws, now, store, rules, followUps: idx.followUps || {} });
+    } else if (opts.only === 'coach' || (!opts.only && coachDue(store, now))) {
       const r = await runCoach(admin, ws, now, store, deadline);
       report.coach = r ? r.headline : 'numbers gathered; the report is written on the next run';
     } else if (opts.only !== 'nurture_build' && rules.get(RULE.nurture)?.enabled && store.nurture?.day !== istDay(now) && istHour(now) >= 10 && istHour(now) < 19) {
@@ -70,13 +74,6 @@ export async function runAgents(opts: { admin: Admin; durable: Admin; ctx: RunCo
         if (opts.only === 'nurture_build') store.nurture = undefined;
         const n = await runNurture({ admin, durable, ctx, ws, now, store, rules, followUps, force: opts.only === 'nurture_build' });
         report.nurture = n;
-      }
-      // OLIVER last (21 Dec 2026): he has the most to get through (1,000+ due steps), so he
-      // takes whatever time is left and can never crowd out Lucy or Emily.
-      // His due steps are carried out by the teammate who does each (lib/planner/act.ts).
-      if (opts.only !== 'nurture_build' && ctx.hasTime()) {
-        try { report.oliver = await runOliver({ admin, durable, ctx, ws, now, store, rules, followUps }); }
-        catch (e) { report.oliver = { error: e instanceof Error ? e.message : 'failed' }; }
       }
     }
   } finally {

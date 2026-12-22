@@ -37,6 +37,7 @@ import {
 import {
   checkDecision, isAiMessage, isAustraliaChat, think as realThink, QUALIFY_TEMPLATES,
   type ChatContext, type ChatFile, type ChatMessage, type Checked, type LeadFacts, type Thinker,
+  CLOCK_RE, TIME_HINT_RE,
 } from './brain';
 import { loadLearned, learnedBlock } from './learned';
 import { applyAus } from '@/lib/aus/james';
@@ -49,6 +50,14 @@ import { type FollowUpEntry,
 export const AI_BUDGET = { stopStartingAfterMs: 15_000, hardStopMs: 23_000 } as const;
 const DEBOUNCE_MS = 45_000;
 const HUMAN_ACTIVE_MS = 10 * 60_000;
+/** Shailen, 22 Dec 2026: "if they message and we don't reply, then you take over". A customer waits this long at most. */
+const TAKE_OVER_MS = 5 * 60_000;
+/** The same for a chat that was handed to a person: a new message nobody answers brings the assistant back. */
+const HOLD_TAKE_OVER_MS = 15 * 60_000;
+/** After a teammate answers, how long before the agreed call is checked and booked. */
+const CALL_CHECK_MS = 3 * 60_000;
+/** A time they gave that never became a call holds the "share a time" follow-ups back this long, and the team is told. */
+const TIME_GIVEN_MS = 3 * 86_400_000;
 const WINDOW_SAFE_MS = 23.5 * 3_600_000;
 const NEW_LEAD_WAIT_MS = 10 * 60_000;
 /** A booking the page did not answer is tried this many more times before a human is called. */
@@ -201,8 +210,15 @@ export async function runAssistant(opts: {
       if (s && (s.status !== 'active' || s.plan || s.seenInboundAt === c.last_inbound_at)) return false;
       return now - ms(c.last_inbound_at) >= DEBOUNCE_MS && now - ms(c.last_inbound_at) <= WINDOW_SAFE_MS;
     });
+    // Chats somebody else answered last: a call time agreed there is still booked (22 Dec 2026).
+    const answered = convs.filter((c) => {
+      const s = states.get(c.id);
+      if (c.last_direction !== 'out' || !c.last_inbound_at) return false;
+      if (s && (s.status !== 'active' || s.plan || s.seenInboundAt === c.last_inbound_at)) return false;
+      return now - ms(c.last_message_at) >= CALL_CHECK_MS && now - ms(c.last_inbound_at) <= WINDOW_SAFE_MS;
+    });
     if (ctx.elapsedMs() < START_DECISIONS_BEFORE_MS) {
-      await Promise.all(waiting.slice(0, MAX_DECISIONS_PER_RUN).map((c) =>
+      await Promise.all([...waiting.slice(0, MAX_DECISIONS_PER_RUN), ...answered].slice(0, MAX_DECISIONS_PER_RUN).map((c) =>
         handleChat(run, c).catch((e) => { report.errors.push(`${c.id.slice(0, 8)}: ${e instanceof Error ? e.message : 'failed'}`); })));
     }
 
@@ -252,7 +268,17 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
   };
 
   // Nothing of theirs waiting, or already dealt with.
-  if (!newest || !last || last.direction !== 'in' || newest.id === state.handledId) return settle(null, '');
+  if (!newest || !last || newest.id === state.handledId) return settle(null, '');
+  // Somebody else wrote after their last message: nothing to answer, but a call time agreed there gets booked.
+  const callCheck = last.direction !== 'in';
+  if (callCheck) {
+    const from = ms(newest.created_at) - 24 * 3_600_000;
+    const recent = delivered.filter((m) => ms(m.created_at) >= from && !m.template_name && !/filled (in|out) your form/i.test(m.body || ''));
+    const typed = recent.some((m) => m.direction === 'out' && m.sent_by && !isAiMessage(m));
+    const theirs = recent.some((m) => m.direction === 'in' && TIME_HINT_RE.test(m.body || ''));
+    const ours = typed && recent.some((m) => m.direction === 'out' && !isAiMessage(m) && m.sent_by && CLOCK_RE.test(m.body || ''));
+    if (!theirs && !ours) return settle(null, '');
+  }
   // Only what arrived after the switch was turned on.
   if (ms(newest.created_at) <= ms(run.config.activatedAt)) return settle(null, '');
   if ((suppRes.data || []).length) return settle('left', 'They said STOP: no reply.');
@@ -264,7 +290,8 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
   // assistant (Shailen, 14 Dec 2026: customers answering a follow-up template were
   // left waiting).
   const humanAt = Math.max(0, ...messages.filter((m) => m.direction === 'out' && m.sent_by && !isAiMessage(m) && !m.template_name).map((m) => ms(m.created_at)));
-  if (now - humanAt < HUMAN_ACTIVE_MS) return;
+  // …but never for longer than five minutes after the customer wrote (22 Dec 2026).
+  if (now - humanAt < (callCheck ? CALL_CHECK_MS : HUMAN_ACTIVE_MS) && (callCheck || now - ms(newest.created_at) < TAKE_OVER_MS)) return;
 
   // A brand new lead's ad-form message belongs to the first-message automation —
   // except an Australia lead's: the assistant answers that itself, with the
@@ -276,6 +303,7 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
   // Count the tries. Three failed attempts and a human gets it.
   const attempts = state.claim?.inboundId === newest.id ? state.claim.attempts + 1 : 1;
   if (attempts > MAX_ATTEMPTS) {
+    if (callCheck) return settle(null, '');
     await handOver(run, conv, state, name, `The assistant could not work out a reply after ${MAX_ATTEMPTS} tries (${state.claim?.error || 'no detail'}).`);
     return settle(null, '');
   }
@@ -284,7 +312,7 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
     deps.freeSlots(admin, run.config.bookingSlug, conv.phone_e164, now),
     meetingsFor(admin, ws, { leadId: conv.lead_id, phoneE164: conv.phone_e164, email: lead?.email ?? null }),
   ]);
-  const chat: ChatContext = { now, phoneE164: conv.phone_e164, lead, state, messages, files, slots, meetings, australia, learned: run.learned };
+  const chat: ChatContext = { now, phoneE164: conv.phone_e164, lead, state, messages, files, slots, meetings, australia, learned: run.learned, callCheck };
 
   const timeoutMs = Math.min(THINK_TIMEOUT_MS, AI_BUDGET.hardStopMs - 4_000 - run.ctx.elapsedMs());
   if (timeoutMs < 6_000) return;                       // not enough of this run left; the next one takes it
@@ -304,6 +332,7 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
       return;
     }
     if (!thought.retryable) {
+      if (callCheck) return settle(null, '');
       await handOver(run, conv, state, name, `The assistant could not answer this chat (${thought.error}).`);
       return settle(null, '');
     }
@@ -314,7 +343,7 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
   idx.problem = null;
 
   // Fee too high, not interested, not now: no more call-booking chasing, whatever happens next.
-  if (thought.decision.stop_chasing && !state.noChase) {
+  if (thought.decision.stop_chasing && !callCheck && !state.noChase) {
     state.noChase = { at: new Date(now).toISOString(), why: (thought.decision.note || 'They said no to the call for now.').slice(0, 200) };
     delete idx.followUps[conv.id];
     (idx.chased ??= {})[conv.id] = state.noChase.at;
@@ -322,6 +351,8 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
   }
 
   const checked = checkDecision(thought.decision, chat);
+  // A teammate has answered already: only the call itself may follow.
+  if (callCheck && checked.kind !== 'book' && checked.kind !== 'reply') return settle(checked.kind === 'wait' ? null : 'waited', 'A teammate answered; no call time to book.');
   if (checked.kind === 'handoff') {
     await handOver(run, conv, state, name, checked.reason);
     return settle(null, '');
@@ -337,7 +368,7 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
     return settle(null, '');
   }
   // AUSTRALIA only (21 Dec 2026): the guide picture goes with the reply, and James's route goes on the lead.
-  if (australia && thought.decision.aus) await applyAus(run, conv, state, lead, name, thought.decision.aus, checked.kind === 'reply' ? plan.steps : null);
+  if (australia && !callCheck && thought.decision.aus) await applyAus(run, conv, state, lead, name, thought.decision.aus, checked.kind === 'reply' ? plan.steps : null, thought.decision.other_person);
   state.plan = { inboundId: newest.id, madeAt: new Date(now).toISOString(), kind: checked.kind, steps: plan.steps };
   state.slotTaken = undefined;
   await settle(null, '');
@@ -386,11 +417,16 @@ Promise<{ steps: PlanStep[] } | { error: string }> {
   const verdict: Verdict = checked.verdict === 'gtv_eligible' ? 'gtv' : checked.verdict === 'gtv_highly_eligible' ? 'gtv_high'
     : checked.verdict === 'ifv_eligible' ? 'ifv' : checked.verdict === 'not_eligible' ? 'not_plain'
       : checked.verdict === 'doctor_plab' ? 'doctor' : checked.verdict === 'dentist_ore' ? 'dentist' : 'not';
-  const fixed = VERDICT_FIXED[verdict];
+  const other = checked.other;
+  const fixed = other && verdict === 'not_plain' ? undefined : VERDICT_FIXED[verdict];
+  // Someone they asked for, not eligible: only our own line about that person goes.
+  if (other && (verdict === 'not' || verdict === 'not_plain')) {
+    return { steps: [...checked.messages.map(text), { kind: 'lead', verdict, reason: checked.note, other, status: 'todo' }] };
+  }
   if (fixed) {
     const steps: PlanStep[] = [text(fixed.replace(/\{\{\s*name\s*\}\}/gi, firstNameOf(lead?.full_name)).trim())];
     for (const m of checked.messages) steps.push(text(m));
-    steps.push({ kind: 'lead', verdict, reason: checked.note, status: 'todo' });
+    steps.push({ kind: 'lead', verdict, reason: checked.note, other, status: 'todo' });
     return { steps };
   }
   const shortcuts = VERDICT_REPLIES[verdict];
@@ -399,15 +435,16 @@ Promise<{ steps: PlanStep[] } | { error: string }> {
   if (error) return { error: `Could not read the saved replies (${error.message}).` };
   type Qr = { shortcut: string; body: string | null; attachments: { path: string; name: string; mime: string; size: number }[] | null };
   const byShortcut = new Map(((data || []) as Qr[]).map((q) => [q.shortcut, q]));
-  const steps: PlanStep[] = [];
+  // Another person: our own line first, then only the brochure from the saved replies (they say "your profile").
+  const steps: PlanStep[] = other ? checked.messages.map(text) : [];
   for (const sc of shortcuts) {
     const qr = byShortcut.get(sc);
     if (!qr || !(qr.body || '').trim()) return { error: `The saved reply "${sc}" is missing, so the verdict could not be sent.` };
-    steps.push(text((qr.body as string).replace(/\{\{\s*name\s*\}\}/gi, firstNameOf(lead?.full_name)).trim()));
+    if (!other) steps.push(text((qr.body as string).replace(/\{\{\s*name\s*\}\}/gi, firstNameOf(lead?.full_name)).trim()));
     for (const a of qr.attachments || []) steps.push({ kind: 'media', path: a.path, name: a.name, mime: a.mime, size: a.size, status: 'todo' });
   }
-  for (const m of checked.messages) steps.push(text(m));
-  steps.push({ kind: 'lead', verdict, reason: checked.note, status: 'todo' });
+  if (!other) for (const m of checked.messages) steps.push(text(m));
+  steps.push({ kind: 'lead', verdict, reason: checked.note, other, status: 'todo' });
   return { steps };
 }
 
@@ -444,7 +481,8 @@ async function carryOut(
     const customerSpoke = rows.some((m) => m.direction === 'in');
     if (humanSpoke || (customerSpoke && plan.kind === 'reply')) {
       state.plan = undefined;
-      if (customerSpoke && !humanSpoke) { state.handledId = undefined; state.seenInboundAt = undefined; }
+      // Looked at again either way: a teammate's "let me book it" does not put the call in the calendar.
+      state.handledId = undefined; state.seenInboundAt = undefined;
       record(idx, state, { conversationId: conv.id, name, kind: 'dropped', note: humanSpoke ? 'A teammate replied first; the draft was dropped.' : 'They wrote again before the reply went; deciding again.' }, at);
       return save();
     }
@@ -558,8 +596,22 @@ async function carryOut(
     if (step.kind === 'lead') {
       step.status = 'doing';
       const v = step.verdict;
-      state.verdict = v; state.verdictAt = at;
-      if (lead) {
+      const good = v === 'gtv' || v === 'gtv_high' || v === 'ifv';
+      const label = step.other ? `Their ${step.other}: ${VERDICT_LABEL[v]}` : VERDICT_LABEL[v];
+      if (step.other) (state.others ??= {})[step.other] = { verdict: v, at };
+      else { state.verdict = v; state.verdictAt = at; }
+      // A second person never lowers the lead: someone already assessed keeps their own result.
+      const leaveLead = !!step.other && ((!good && (!!state.verdict || ['eligible', 'highly_eligible'].includes(lead?.eligibility || ''))) || (v !== 'gtv_high' && lead?.eligibility === 'highly_eligible'));
+      if (step.other && good) {
+        state.noChase = undefined;
+        if (idx.chased) delete idx.chased[conv.id];
+        if (lead?.stage === 'junk') {
+          await durable.from('leads').update({ stage: 'cold' }).eq('id', lead.id).eq('stage', 'junk');
+          await durable.from('activity').insert({ workspace_id: ws, user_id: run.aiUser, lead_id: lead.id, action: 'moved_stage', meta: { from: 'junk', to: 'cold' } });
+          lead.stage = 'cold';
+        }
+      }
+      if (lead && !leaveLead) {
         const isIfvLead = /ifv|innovator/i.test(lead.visa_type || '');
         // Doctors and dentists are not counted for GTV (not_eligible keeps the GTV chases and the
         // PC1 / PC2 call messages away), but they are live leads for their own route: tagged, never Junk.
@@ -590,11 +642,11 @@ async function carryOut(
       await durable.from('relay_messages').insert({
         workspace_id: ws, conversation_id: conv.id, direction: 'out', is_internal: true, status: 'sent',
         sent_by: run.aiUser, template_values: { ai: true },
-        body: `Assistant's verdict: ${VERDICT_LABEL[v]}.${step.reason ? ` ${step.reason}` : ''}`,
+        body: `Assistant's verdict: ${label}.${step.reason ? ` ${step.reason}` : ''}`,
       });
       step.status = 'done';
       report.verdicts++;
-      record(idx, state, { conversationId: conv.id, name, kind: 'verdict', note: `${VERDICT_LABEL[v]}.${step.reason ? ` ${step.reason}` : ''}` }, at);
+      record(idx, state, { conversationId: conv.id, name, kind: 'verdict', note: `${label}.${step.reason ? ` ${step.reason}` : ''}` }, at);
       await save();
       continue;
     }
@@ -612,14 +664,14 @@ async function carryOut(
 // ---- telling Shailen, while the assistant keeps replying (14 Dec 2026) ----------
 
 /** Something only a person can do: a note in the chat and a push to the team's phones. The chat stays with the assistant. */
-async function alertTeam(run: Run, conv: ConvRow, state: AiState, name: string, text: string): Promise<void> {
+async function alertTeam(run: Run, conv: ConvRow, state: AiState, name: string, text: string, tail = 'The assistant has replied to the customer and is still handling this chat.'): Promise<void> {
   const { durable, ws, now, idx } = run;
   const at = new Date(now).toISOString();
   record(idx, state, { conversationId: conv.id, name, kind: 'alerted', note: text }, at);
   await durable.from('relay_messages').insert({
     workspace_id: ws, conversation_id: conv.id, direction: 'out', is_internal: true, status: 'sent',
     sent_by: run.aiUser, template_values: { ai: true },
-    body: `For Shailen: ${text} (The assistant has replied to the customer and is still handling this chat.)`,
+    body: `For Shailen: ${text} (${tail})`,
   }).then(() => undefined, () => undefined);
   await run.deps.push(run.admin, ws, { title: `Action needed · ${name}`, body: text.slice(0, 160), url: '/', tag: `ai-alert-${conv.id}` })
     .catch(() => undefined);
@@ -656,6 +708,10 @@ async function releaseHolds(run: Run): Promise<void> {
   const { data } = await admin.from('relay_messages').select('conversation_id, created_at, template_values')
     .in('conversation_id', ids).eq('direction', 'out').eq('is_internal', false).not('sent_by', 'is', null)
     .gte('created_at', new Date(oldest).toISOString()).order('created_at', { ascending: false }).limit(1000);
+  // They wrote again after the hand-over and nobody answered: the assistant takes the chat back
+  // and answers (Shailen, 22 Dec 2026). A chat switched off by hand stays off.
+  const { data: held } = await admin.from('relay_conversations').select('id, last_inbound_at').in('id', ids);
+  const wrote = new Map(((held || []) as { id: string; last_inbound_at: string | null }[]).map((c) => [c.id, ms(c.last_inbound_at)]));
   const lastHuman = new Map<string, number>();
   for (const m of (data || []) as { conversation_id: string; created_at: string; template_values: { ai?: boolean } | null }[]) {
     if (m.template_values?.ai === true) continue;
@@ -666,8 +722,18 @@ async function releaseHolds(run: Run): Promise<void> {
     const human = lastHuman.get(id) ?? 0;
     const answered = human > ms(h.at) && now - human >= HOLD_RELEASE_MS;
     const stale = now - ms(h.at) >= HOLD_EXPIRE_MS;
-    if (!answered && !stale) continue;
+    const theirs = wrote.get(id) ?? 0;
+    const ignored = theirs > ms(h.at) && theirs > human && now - theirs >= HOLD_TAKE_OVER_MS && now - theirs <= WINDOW_SAFE_MS;
+    if (!answered && !stale && !ignored) continue;
     const state = await loadState(admin, ws, id);
+    if (ignored && state.status === 'hold') {
+      state.status = 'active'; state.holdReason = undefined; state.holdAt = undefined;
+      state.claim = undefined; state.plan = undefined; state.handledId = undefined; state.seenInboundAt = undefined;
+      record(idx, state, { conversationId: id, name: h.name, kind: 'resumed', note: 'They wrote again and nobody answered: the assistant is back on this chat.' }, new Date(now).toISOString());
+      await saveState(durable, ws, id, state);
+      delete idx.holds[id];
+      continue;
+    }
     if (state.status === 'hold') {
       await resumeChat(admin, id, state);
       record(idx, state, { conversationId: id, name: h.name, kind: 'resumed', note: answered ? 'A teammate replied and 12 hours passed: the assistant is back on this chat.' : 'Two weeks passed: the assistant is back on this chat.' }, new Date(now).toISOString());
@@ -732,7 +798,7 @@ export async function pickJunk(admin: Admin, ws: string, now: number): Promise<{
   const picks = [...all.values()].filter((l) => {
     const tags = l.tags || [];
     if (tags.includes('aus_not_fit')) return true;
-    return !tags.includes('australia') && !tags.includes(DOCTOR_TAG) && !/ifv|innovator/i.test(l.visa_type || '');
+    return l.eligibility === 'not_eligible' && !tags.includes('australia') && !tags.includes(DOCTOR_TAG) && !/ifv|innovator/i.test(l.visa_type || '');
   });
   if (!picks.length) return [];
   const ids = picks.map((l) => l.id);
@@ -1283,6 +1349,22 @@ async function sendFollowUps(run: Run): Promise<void> {
     const quietSince = Math.max(ms(f.since), ms(f.lastAt), ms(conv.last_message_at));
     if (now - quietSince < gap(f.step)) continue;
     if (heldByEcosystem(eco.get(id), now) || recentlyAutomated.has(id)) continue;
+    // They already gave a time and it never became a call: do not ask "please share a time" again.
+    if (now - ms(conv.last_inbound_at) < TIME_GIVEN_MS) {
+      const { data: tail } = await admin.from('relay_messages').select('id, direction, body, template_values, created_at')
+        .eq('conversation_id', id).eq('is_internal', false).order('created_at', { ascending: false }).limit(12);
+      const rows = (tail || []) as { id: string; direction: string; body: string | null; template_values: { ai?: boolean } | null; created_at: string }[];
+      const at0 = rows.findIndex((m) => m.direction === 'in');
+      const theirs = rows[at0];
+      if (theirs && CLOCK_RE.test(theirs.body || '') && !/filled (in|out) your form/i.test(theirs.body || '') && !rows.slice(0, at0).some((m) => m.template_values?.ai === true)) {
+        if (state.timeAlerted !== theirs.id) {
+          state.timeAlerted = theirs.id;
+          await alertTeam(run, conv, state, f.name, `${f.name} gave a time for the call ("${(theirs.body || '').slice(0, 60)}") and nothing is booked. Please book it.`, 'The follow-up message was held back.');
+          await saveState(durable, ws, id, state);
+        }
+        continue;
+      }
+    }
 
     const field = fields[conv.lead_id || ''] || (lead?.industry === 'research' ? 'research' : 'technology');
     const r = await sendTemplateToLead(admin, {

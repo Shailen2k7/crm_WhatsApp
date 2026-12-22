@@ -40,7 +40,7 @@ export type PlanStep =
   | { kind: 'text'; body: string; status: StepStatus; messageId?: string }
   | { kind: 'media'; path: string; name: string; mime: string; size: number; status: StepStatus; messageId?: string }
   | { kind: 'book'; slot: string; email: string; reschedule: boolean; thenTexts: string[]; status: StepStatus; /** Slow-page retries so far. */ tries?: number }
-  | { kind: 'lead'; verdict: Verdict; reason: string; status: StepStatus }
+  | { kind: 'lead'; verdict: Verdict; reason: string; status: StepStatus; /** The verdict is on someone they asked for (a wife), not on them. */ other?: string }
   | { kind: 'note'; body: string; status: StepStatus };
 export type StepStatus = 'todo' | 'doing' | 'done' | 'failed' | 'unknown';
 
@@ -59,6 +59,10 @@ export interface AiState {
   plan?: { inboundId: string; madeAt: string; kind: 'reply' | 'verdict' | 'book'; steps: PlanStep[] };
   verdict?: Verdict;
   verdictAt?: string;
+  /** Verdicts on people they asked for in this chat (22 Dec 2026): "wife" → the verdict. */
+  others?: Record<string, { verdict: Verdict; at: string }>;
+  /** The customer message with a call time in it that the team was already told about. */
+  timeAlerted?: string;
   /** Australia leads (21 Dec 2026): James's latest route, when it was set, and the guide images already sent. */
   ausRoute?: AusRoute;
   ausRouteAt?: string;

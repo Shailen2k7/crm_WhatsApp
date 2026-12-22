@@ -54,7 +54,14 @@ export interface ChatContext {
   australia?: boolean;
   /** Shailen's answers to earlier hand-overs (lib/ai/learned.ts), already rendered. */
   learned?: string;
+  /** Someone on the team (or an automated message) wrote after the customer's last message: only the call is checked. */
+  callCheck?: boolean;
 }
+
+/** A clock time ("2:45", "4 pm", "at 6"): they have said when they can talk. */
+export const CLOCK_RE = /\b(\d{1,2}\s*[:.]\s*\d{2}(?!\d)|\d{1,2}\s*(am|pm|a\.m|p\.m|o'?\s?clock|baje)\b|(at|around|by|after|before)\s+\d{1,2}(?![\d%/-]))/i;
+/** Any sign that a call time is being arranged. Only decides whether the chat is worth reading. */
+export const TIME_HINT_RE = new RegExp(`${CLOCK_RE.source}|\\b(today|tomorrow|tmrw|tmr|tonight|morning|afternoon|evening|weekend|any\\s?time|kal|aaj|(mon|tues|wednes|thurs|fri|satur|sun)day)\\b`, 'i');
 
 /** The Meta form text of the Australia campaign ("Our professional fee for Australian PR is …"). */
 const AUSTRALIA_FORM_RE = /australian\s+pr\b/i;
@@ -91,6 +98,8 @@ export interface Decision {
   /** Something a person must do, sent to Shailen's phone while the assistant still replies (14 Dec 2026). */
   alert?: string;
   note: string;
+  /** The verdict or assessment is for someone they asked for ("wife", "husband"…), not for them. */
+  other_person?: string;
   /** Australia leads only (21 Dec 2026): James's route assessment, the guide image to send, and why. */
   aus?: { route: AusRoute | 'none'; guide: 'none' | '189_190' | '190' | '858'; reason: string };
 }
@@ -98,7 +107,7 @@ export interface Decision {
 const DECISION_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['action', 'messages', 'verdict', 'slot', 'email', 'handoff_reason', 'stop_chasing', 'alert', 'note'],
+  required: ['action', 'messages', 'verdict', 'slot', 'email', 'handoff_reason', 'stop_chasing', 'alert', 'other_person', 'note'],
   properties: {
     action: { type: 'string', enum: ['reply', 'verdict', 'book', 'handoff', 'wait'] },
     messages: { type: 'array', items: { type: 'string' } },
@@ -108,6 +117,7 @@ const DECISION_SCHEMA = {
     handoff_reason: { type: 'string' },
     stop_chasing: { type: 'boolean' },
     alert: { type: 'string' },
+    other_person: { type: 'string' },
     note: { type: 'string' },
   },
 } as const;
@@ -202,6 +212,8 @@ export function buildPrompt(ctx: ChatContext): Anthropic.Beta.BetaContentBlockPa
     lead ? `In the CRM: stage "${lead.stage || 'none'}", interested in ${ctx.australia ? 'Australian PR' : /ifv|innovator/i.test(lead.visa_type || '') ? 'the Innovator Founder Visa' : 'the Global Talent Visa'}, source ${lead.source || 'unknown'}.` : 'Not in the CRM yet.',
     `Email on file: ${lead?.email || emailInChat || ''}`,
     `Verdict already given in this chat: ${already || 'none yet'}.`,
+    ...Object.entries(state.others || {}).map(([who, v]) => `Verdict already given for their ${who}: ${v.verdict}.`),
+    ctx.callCheck ? 'CALL CHECK ONLY: a teammate has already answered their last message. Follow "When a teammate has already replied" in your instructions: "book", one short "reply" about the call time, or "wait".' : '',
     (() => { const q = quickAnswer(ctx.messages); return q.askedAt ? `Quick profile questions (qq1) sent ${stamp(q.askedAt)}: ${q.answered ? 'they answered (see the chat), so their answer is their profile' : 'no answer yet'}.` : ''; })(),
     `Booking link already sent: ${ctx.messages.some((m) => m.direction === 'out' && /crm\.migrizo\.com\/book/.test(m.body || '')) ? 'yes' : 'no'}.`,
     `Call booked: ${upcoming.length ? upcoming.map((m) => describeSlot(m.starts_at, ctx.phoneE164)).join('; ') : 'none'}.`,
@@ -304,6 +316,7 @@ export const think: Thinker = async (ctx, opts) => {
         handoff_reason: typeof d.handoff_reason === 'string' ? d.handoff_reason : '',
         alert: typeof d.alert === 'string' ? d.alert : '',
         note: typeof d.note === 'string' ? d.note : '',
+        other_person: typeof d.other_person === 'string' ? d.other_person.trim().toLowerCase().slice(0, 30) : '',
         ...(ctx.australia ? { aus: ausOf(parsed) } : {}),
       },
       usage: {
@@ -355,7 +368,7 @@ function badLink(text: string): string | null {
 
 export type Checked =
   | { kind: 'reply'; messages: string[]; note: string; alert?: string }
-  | { kind: 'verdict'; verdict: Exclude<DecisionVerdict, 'none'>; messages: string[]; note: string; alert?: string }
+  | { kind: 'verdict'; verdict: Exclude<DecisionVerdict, 'none'>; messages: string[]; note: string; alert?: string; other?: string }
   | { kind: 'book'; slot: string; email: string; reschedule: boolean; messages: string[]; note: string; alert?: string }
   | { kind: 'wait'; note: string }
   | { kind: 'handoff'; reason: string };
@@ -405,17 +418,22 @@ export function checkDecision(d: Decision, ctx: ChatContext): Checked {
   }
 
   if (d.action === 'verdict') {
-    if (ctx.australia || d.verdict === 'none' || verdictInThread(ctx.messages) || ctx.state.verdict) return reviewCall();
+    // Someone they asked for (a wife, a husband…) is assessed right here, once (Shailen, 22 Dec 2026).
+    const other = (d.other_person || '').trim().toLowerCase() || undefined;
+    if (ctx.australia || d.verdict === 'none') return reviewCall();
+    if (other ? ctx.state.others?.[other] : verdictInThread(ctx.messages) || ctx.state.verdict) return reviewCall();
     const hasProfile = ctx.files.some((f) => f.pdfBase64 || f.imageBase64 || (f.text && f.text.length > 200))
       || quickAnswer(ctx.messages).answered
-      || ctx.messages.filter((m) => m.direction === 'in' && !/filled (in|out) your form/i.test(m.body || '')).map((m) => m.body || '').join(' ').length > 100;
+      || ctx.messages.filter((m) => m.direction === 'in' && !/filled (in|out) your form/i.test(m.body || '')).map((m) => m.body || '').join(' ').length > (other ? 40 : 100);
     if (!hasProfile && !NO_CV_VERDICTS.includes(d.verdict)) {
-      return instead(`Could you please share your updated CV here${first ? `, ${first}` : ''}? A PDF works best, or a short summary of your current role, field, years of experience and qualifications.`,
+      return instead(`Could you please share ${other ? `your ${other}'s` : 'your'} updated CV here${first ? `, ${first}` : ''}? A PDF works best, or a short summary of ${other ? 'their' : 'your'} current role, field, years of experience and qualifications.`,
         'No CV or written profile yet: asked for it instead of a verdict.');
     }
     if (messages.length > 1) return handoff('The assistant wrote more than one extra line for a verdict.');
     if (messages.some((m) => m.includes('{{MEET_LINK}}'))) return handoff('The verdict line referred to a meeting link.');
-    return { kind: 'verdict', verdict: d.verdict, messages, note, alert };
+    // The saved messages say "your profile": for another person the result is said in our own words.
+    if (other && !messages.length && !NO_CV_VERDICTS.includes(d.verdict)) return handoff(`The assistant assessed their ${other} but wrote no message.`);
+    return { kind: 'verdict', verdict: d.verdict, messages, note, alert, other };
   }
 
   if (d.action === 'book') {
@@ -423,7 +441,7 @@ export function checkDecision(d: Decision, ctx: ChatContext): Checked {
     if (!slot) {
       const near = nearestSlots(ctx.slots, d.slot, 2).map((iso) => describeSlot(iso, ctx.phoneE164));
       if (!near.length) return handoff(`The assistant tried to book ${d.slot || 'a time'} and the calendar shows no free times.`);
-      return instead(`Sorry${first ? `, ${first}` : ''}, that time is not available. The nearest free times are ${near.join(' or ')}. Which one suits you?`,
+      return instead(`${first ? `${first}, that` : 'That'} time is not available. The nearest free times are ${near.join(' or ')}. Which one suits you?`,
         `The time asked for (${d.slot || 'none'}) is not free: offered the nearest free times.`);
     }
     const email = (ctx.lead?.email || d.email || '').trim().toLowerCase();
