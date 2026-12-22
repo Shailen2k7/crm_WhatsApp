@@ -41,7 +41,7 @@ import {
 } from './brain';
 import { loadLearned, learnedBlock } from './learned';
 import { applyAus } from '@/lib/aus/james';
-import { NOT_ELIGIBLE_MESSAGE, DOCTOR_ROUTE_MESSAGE, DENTIST_ROUTE_MESSAGE } from './playbook';
+import { NOT_ELIGIBLE_MESSAGE, JOB_SEEKER_MESSAGE, JOB_SEEKER_AUS_MESSAGE, DOCTOR_ROUTE_MESSAGE, DENTIST_ROUTE_MESSAGE } from './playbook';
 import { type FollowUpEntry,
   loadConfig, loadIndex, loadState, loadStates, record, saveIndex, saveState,
   type AiConfig, type AiIndex, type AiState, type PlanStep, type Verdict,
@@ -104,12 +104,14 @@ const VERDICT_REPLIES: Record<Verdict, string[]> = {
   not_plain: [],
   doctor: [],
   dentist: [],
+  job_seeker: [],
 };
 /** Verdicts whose message is fixed in the playbook rather than a saved reply (Shailen, 2 Dec 2026). */
 const VERDICT_FIXED: Partial<Record<Verdict, string>> = {
   not_plain: NOT_ELIGIBLE_MESSAGE,
   doctor: DOCTOR_ROUTE_MESSAGE,
   dentist: DENTIST_ROUTE_MESSAGE,
+  job_seeker: JOB_SEEKER_MESSAGE,
 };
 /** The CRM tag on doctors and dentists, so the team can find them (they are not GTV leads). */
 const DOCTOR_TAG = 'doctor-route';
@@ -121,6 +123,7 @@ const VERDICT_LABEL: Record<Verdict, string> = {
   doctor: 'Doctor: not counted for the Global Talent Visa, PLAB route shared',
   dentist: 'Dentist: not counted for the Global Talent Visa, ORE route shared',
   ifv: 'Eligible to explore the Innovator Founder Visa',
+  job_seeker: 'Not a fit: only looking for a job, politely closed',
 };
 
 type Admin = SupabaseClient;
@@ -416,9 +419,10 @@ Promise<{ steps: PlanStep[] } | { error: string }> {
 
   const verdict: Verdict = checked.verdict === 'gtv_eligible' ? 'gtv' : checked.verdict === 'gtv_highly_eligible' ? 'gtv_high'
     : checked.verdict === 'ifv_eligible' ? 'ifv' : checked.verdict === 'not_eligible' ? 'not_plain'
-      : checked.verdict === 'doctor_plab' ? 'doctor' : checked.verdict === 'dentist_ore' ? 'dentist' : 'not';
+      : checked.verdict === 'doctor_plab' ? 'doctor' : checked.verdict === 'dentist_ore' ? 'dentist' : checked.verdict === 'job_seeker' ? 'job_seeker' : 'not';
   const other = checked.other;
-  const fixed = other && verdict === 'not_plain' ? undefined : VERDICT_FIXED[verdict];
+  const fixed = other && verdict === 'not_plain' ? undefined
+    : verdict === 'job_seeker' && (lead?.tags || []).includes('australia') ? JOB_SEEKER_AUS_MESSAGE : VERDICT_FIXED[verdict];
   // Someone they asked for, not eligible: only our own line about that person goes.
   if (other && (verdict === 'not' || verdict === 'not_plain')) {
     return { steps: [...checked.messages.map(text), { kind: 'lead', verdict, reason: checked.note, other, status: 'todo' }] };
@@ -597,12 +601,15 @@ async function carryOut(
       step.status = 'doing';
       const v = step.verdict;
       const good = v === 'gtv' || v === 'gtv_high' || v === 'ifv';
+      const wasJobSeeker = !step.other && state.verdict === 'job_seeker';
       const label = step.other ? `Their ${step.other}: ${VERDICT_LABEL[v]}` : VERDICT_LABEL[v];
       if (step.other) (state.others ??= {})[step.other] = { verdict: v, at };
       else { state.verdict = v; state.verdictAt = at; }
       // A second person never lowers the lead: someone already assessed keeps their own result.
       const leaveLead = !!step.other && ((!good && (!!state.verdict || ['eligible', 'highly_eligible'].includes(lead?.eligibility || ''))) || (v !== 'gtv_high' && lead?.eligibility === 'highly_eligible'));
-      if (step.other && good) {
+      // Only wanted a job: no chase of any kind from here on.
+      if (v === 'job_seeker') { state.noChase = { at, why: 'Only looking for a job: politely closed.' }; delete idx.followUps[conv.id]; (idx.chased ??= {})[conv.id] = at; }
+      if ((step.other || wasJobSeeker) && good) {
         state.noChase = undefined;
         if (idx.chased) delete idx.chased[conv.id];
         if (lead?.stage === 'junk') {
@@ -624,7 +631,7 @@ async function carryOut(
         }
         // Not eligible for GTV: the team moves these leads to Junk (with or without the IFV offer).
         // Only from the early stages; a lead the team is working (hot, won, lost…) keeps its stage.
-        if ((v === 'not' || v === 'not_plain') && JUNK_FROM.has(lead.stage || '')) {
+        if ((v === 'not' || v === 'not_plain' || v === 'job_seeker') && JUNK_FROM.has(lead.stage || '')) {
           const { error: stErr } = await durable.from('leads').update({ stage: 'junk' }).eq('id', lead.id).eq('stage', lead.stage || '');
           if (!stErr) {
             await durable.from('activity').insert({

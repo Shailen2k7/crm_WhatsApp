@@ -77,7 +77,7 @@ export function isAustraliaChat(lead: Pick<LeadFacts, 'tags'> | null, messages: 
 
 export type DecisionAction = 'reply' | 'verdict' | 'book' | 'handoff' | 'wait';
 export type DecisionVerdict = 'none' | 'gtv_eligible' | 'gtv_highly_eligible' | 'not_eligible_offer_ifv' | 'not_eligible'
-  | 'doctor_plab' | 'dentist_ore' | 'ifv_eligible';
+  | 'doctor_plab' | 'dentist_ore' | 'ifv_eligible' | 'job_seeker';
 /** The Qualifier's "3 quick questions" templates (16 Dec 2026): a short answer to them counts as a profile. */
 export const QUALIFY_TEMPLATES = ['qq1'];
 /** The last quick-questions message, and whether they answered it. */
@@ -114,7 +114,7 @@ const DECISION_SCHEMA = {
   properties: {
     action: { type: 'string', enum: ['reply', 'verdict', 'book', 'handoff', 'wait'] },
     messages: { type: 'array', items: { type: 'string' } },
-    verdict: { type: 'string', enum: ['none', 'gtv_eligible', 'gtv_highly_eligible', 'not_eligible_offer_ifv', 'not_eligible', 'doctor_plab', 'dentist_ore', 'ifv_eligible'] },
+    verdict: { type: 'string', enum: ['none', 'gtv_eligible', 'gtv_highly_eligible', 'not_eligible_offer_ifv', 'not_eligible', 'doctor_plab', 'dentist_ore', 'ifv_eligible', 'job_seeker'] },
     slot: { type: 'string' },
     email: { type: 'string' },
     handoff_reason: { type: 'string' },
@@ -166,6 +166,7 @@ export function verdictInThread(messages: ChatMessage[]): string | null {
       return /innovator founder/.test(b) ? 'not eligible for the Global Talent Visa (Innovator Founder Visa offered)'
         : 'not eligible for the Global Talent Visa (not from tech, no other route offered)';
     }
+    if (/do not arrange jobs or work permits\.\s+unfortunately|australian routes we handle, and we do not arrange jobs/.test(b)) return 'job seeker: politely closed, nothing to offer';
     if (/eligible to explore the uk innovator founder/.test(b)) return 'eligible to explore the Innovator Founder Visa';
   }
   return null;
@@ -210,7 +211,7 @@ export function buildPrompt(ctx: ChatContext): Anthropic.Beta.BetaContentBlockPa
     `Now: ${stamp(new Date(ctx.now).toISOString())} IST, ${new Intl.DateTimeFormat('en-GB', { timeZone: IST, weekday: 'long' }).format(new Date(ctx.now))}.`,
     `Customer: ${lead?.full_name?.trim() || 'name not known'} (WhatsApp ${ctx.phoneE164.slice(0, 4)}…).`,
     ctx.australia
-      ? `Australia lead: YES. They came from Migrizo's Australian PR ad campaign: follow "# Australia leads" in your instructions, never a verdict. Your route so far: ${ctx.state.ausRoute ? `${ctx.state.ausRoute} (${AUS_ROUTE_LABEL[ctx.state.ausRoute]})` : 'not set yet'}. Guide images already sent: ${(ctx.state.ausGuides || []).join(', ') || 'none'}.`
+      ? `Australia lead: YES. They came from Migrizo's Australian PR ad campaign: follow "# Australia leads" in your instructions, never a verdict (except "job_seeker", step 0). Your route so far: ${ctx.state.ausRoute ? `${ctx.state.ausRoute} (${AUS_ROUTE_LABEL[ctx.state.ausRoute]})` : 'not set yet'}. Guide images already sent: ${(ctx.state.ausGuides || []).join(', ') || 'none'}.`
       : '',
     lead ? `In the CRM: stage "${lead.stage || 'none'}", interested in ${ctx.australia ? 'Australian PR' : /ifv|innovator/i.test(lead.visa_type || '') ? 'the Innovator Founder Visa' : 'the Global Talent Visa'}, source ${lead.source || 'unknown'}.` : 'Not in the CRM yet.',
     isManualLead(lead) ? 'ADDED BY HAND: the team put this person in the CRM themselves and already knows them. Never ask them for a CV, resume, LinkedIn or a profile summary, whatever the journey below says (Shailen\'s rule, 22 Dec 2026). Answer what they ask and offer the free call with Shailen; if they ask whether they qualify and there is no verdict, say Shailen will go through it with them on the call. If they send a CV on their own, assess it as usual.' : '',
@@ -279,6 +280,11 @@ export type ThinkResult =
 
 export type Thinker = (ctx: ChatContext, opts: { signal?: AbortSignal; timeoutMs: number }) => Promise<ThinkResult>;
 
+/** Hindi in either script. The chat is in English only (Shailen, 22 Dec 2026). */
+const HINDI_WORDS = /\b(aap|aapka|aapki|aapke|aapko|hai|hain|kya|kaise|kaisa|nahi|nahin|kijiye|kariye|dijiye|bata|batao|bataiye|karte|karna|raha|rahe|rahi|mujhe|humein|hum|aur|ji|theek|accha|abhi|kaam|baat|koi|bhi|liye|mein|thoda|padhai|sakte|chahiye|dhanyavaad|shukriya|namaste)\b/gi;
+export const isHindi = (text: string): boolean =>
+  /[\u0900-\u0DFF]/.test(text) || new Set((text.match(HINDI_WORDS) || []).map((w) => w.toLowerCase())).size >= 2;
+
 /** Asks Claude what to do next. Never throws. */
 export const think: Thinker = async (ctx, opts) => {
   if (!process.env.ANTHROPIC_API_KEY) return { ok: false, error: 'ANTHROPIC_API_KEY is not set on the server.', retryable: false };
@@ -308,6 +314,8 @@ export const think: Thinker = async (ctx, opts) => {
     try { parsed = JSON.parse(text); } catch { return { ok: false, error: 'The answer was not valid JSON.', retryable: true }; }
     const d = parsed as Partial<Decision>;
     if (!d || typeof d.action !== 'string' || !Array.isArray(d.messages)) return { ok: false, error: 'The answer was incomplete.', retryable: true };
+    // Never sent: the next run writes it again, in English.
+    if (d.messages.some((m) => typeof m === 'string' && isHindi(m))) return { ok: false, error: 'The answer was not in English.', retryable: true };
     return {
       ok: true,
       decision: {
@@ -424,8 +432,17 @@ export function checkDecision(d: Decision, ctx: ChatContext): Checked {
   if (d.action === 'verdict') {
     // Someone they asked for (a wife, a husband…) is assessed right here, once (Shailen, 22 Dec 2026).
     const other = (d.other_person || '').trim().toLowerCase() || undefined;
+    const kept = ctx.state.verdict && ctx.state.verdict !== 'job_seeker' ? ctx.state.verdict : '';
+    const before = kept || verdictInThread(ctx.messages) || ctx.state.verdict || '';
+    // Only looking for a job: one gentle close, never a question or a call (Shailen, 22 Dec 2026).
+    if (d.verdict === 'job_seeker') {
+      if (before || other) return { kind: 'wait', note: note || 'Job seeker, already answered.' };
+      if (isManualLead(ctx.lead)) return { kind: 'wait', note: 'Added by hand and asking about a job: left to the team.' };
+      return { kind: 'verdict', verdict: 'job_seeker', messages: [], note, alert };
+    }
     if (ctx.australia || d.verdict === 'none') return reviewCall();
-    if (other ? ctx.state.others?.[other] : verdictInThread(ctx.messages) || ctx.state.verdict) return reviewCall();
+    // Someone closed as a job seeker who then shows a real career is assessed normally.
+    if (other ? ctx.state.others?.[other] : before && !/^job.seeker/.test(before)) return reviewCall();
     const hasProfile = ctx.files.some((f) => f.pdfBase64 || f.imageBase64 || (f.text && f.text.length > 200))
       || quickAnswer(ctx.messages).answered
       || ctx.messages.filter((m) => m.direction === 'in' && !/filled (in|out) your form/i.test(m.body || '')).map((m) => m.body || '').join(' ').length > (other ? 40 : 100);
