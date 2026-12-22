@@ -59,7 +59,7 @@ type Meeting = { id: string; lead_id: string | null; starts_at: string; status: 
 type Lead = {
   id: string; full_name: string | null; stage: string | null; visa_type: string | null; tags: string[] | null; retired_at: string | null;
   eligibility: string | null; is_spotlight: boolean | null; profile_text: string | null; profile_received: boolean | null; cv_path: string | null;
-  industry: string | null; intake: Record<string, unknown> | null; last_note_author_id: string | null;
+  industry: string | null; intake: Record<string, unknown> | null; last_note_author_id: string | null; created_by: string | null;
 };
 type Msg = { conversation_id: string; direction: 'in' | 'out'; body: string | null; media_type: string | null; template_name: string | null; sent_by: string | null; created_at: string };
 
@@ -108,7 +108,7 @@ export async function runScreener(opts: {
   const leadIds = [...new Set(meetings.map((m) => m.lead_id!))];
 
   const [leadsRes, convRes, notesRes, pastRes, riyaRes, stopRes] = await Promise.all([
-    admin.from('leads').select('id, full_name, stage, visa_type, tags, retired_at, eligibility, is_spotlight, profile_text, profile_received, cv_path, industry, intake, last_note_author_id').in('id', leadIds),
+    admin.from('leads').select('id, full_name, stage, visa_type, tags, retired_at, eligibility, is_spotlight, profile_text, profile_received, cv_path, industry, intake, last_note_author_id, created_by').in('id', leadIds),
     admin.from('relay_conversations').select('id, lead_id, phone_e164, last_message_at').eq('workspace_id', ws).in('lead_id', leadIds),
     admin.from('notes').select('lead_id').in('lead_id', leadIds).not('author_id', 'is', null).limit(1000),
     admin.from('meetings').select('lead_id').in('lead_id', leadIds).eq('status', 'completed').limit(1000),
@@ -144,7 +144,7 @@ export async function runScreener(opts: {
     const lead = leadById.get(m.lead_id!);
     if (!lead || lead.retired_at) continue;
     // Never touched.
-    if (POSITIVE.has(lead.eligibility || '') || lead.is_spotlight || teamNote.has(lead.id) || lead.last_note_author_id
+    if (POSITIVE.has(lead.eligibility || '') || lead.is_spotlight || lead.created_by || teamNote.has(lead.id) || lead.last_note_author_id
       || hadCall.has(lead.id) || byRiya.has(m.id) || /booked on whatsapp/i.test(m.notes || '') || PROTECTED_STAGES.has(lead.stage || '')) {
       if (screen[m.id] && !screen[m.id].cancelled) delete screen[m.id];
       continue;

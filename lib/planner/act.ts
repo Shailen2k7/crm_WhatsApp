@@ -31,6 +31,7 @@ import {
 } from '@/lib/agents/common';
 import type { RunContext } from '@/lib/automation/run-context';
 import { agentNote } from '@/lib/team/notes';
+import { asksForCv, isManualLead } from '@/lib/manual-leads';
 import { loadPlanner, loadDecisions, entriesOf, type IdxEntry, type PlanDecision } from './planner';
 import { handToRiya, riyaAuto, agentQueuedToday, type RiyaAsk } from '@/lib/team/riya';
 
@@ -128,6 +129,13 @@ export async function runOliver(opts: {
     const c = conv as { id: string; phone_e164: string; lead_id: string | null } | null;
     if (!c) { drop(d, 'chat not found'); continue; }
     const person = { leadId: d.leadId, conv: c.id, phone: c.phone_e164, name: d.name };
+
+    // Added by hand: never asked for a CV or their profile, by message or by phone (Shailen, 22 Dec 2026).
+    if (d.action === 'qualify' || (d.action === 'send_template' && asksForCv(d.template)) || (d.action === 'ai_call' && d.purpose === 'profile')) {
+      const { data: by, error: byErr } = await admin.from('leads').select('created_by').eq('id', d.leadId).maybeSingle();
+      if (byErr) { later(d, 'could not check how they were added'); continue; }
+      if (isManualLead(by as { created_by: string | null } | null)) { drop(d, 'added by hand: no CV request'); continue; }
+    }
 
     // ---- James's call-booking chase -------------------------------------------------
     if (d.action === 'chase') {

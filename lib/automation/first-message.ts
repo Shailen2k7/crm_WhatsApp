@@ -27,6 +27,7 @@
 // =============================================================================
 import { toE164 } from '@/lib/phone';
 import { getVisaMeta } from '@/lib/types';
+import { isManualLead } from '@/lib/manual-leads';
 
 export const RECENT_WINDOW_HOURS = 72;
 export const T1_KEY = 'new_lead_first';
@@ -48,8 +49,6 @@ export const T1_LINKEDIN_KEY = 'new_lead_first_linkedin';
 /** The second message, straight after gtv_e1: the call booking link. */
 export const LINKEDIN_SECOND_TEMPLATE = 'gtv_e2';
 export const T1_KEYS = [T1_KEY, T1_IFV_KEY, T1_AUS_KEY, T1_LINKEDIN_KEY];
-/** A lead the team adds by hand waits this long for the GTV T1, so a LinkedIn tag added just after counts. */
-export const MANUAL_LEAD_HOLD_MS = 10 * 60_000;
 export const MAX_ATTEMPTS = 3;
 /** How long to wait after attempt N (1-based) before attempt N+1. */
 export const RETRY_BACKOFF_MS = [0, 15 * 60_000, 2 * 3_600_000];
@@ -134,8 +133,13 @@ export function isLinkedInLead(l: Pick<LeadRow, 'tags' | 'created_by'>): boolean
   return !!l.created_by && (l.tags || []).some((t) => /linked\s*-?\s*in/i.test(t || ''));
 }
 
-/** Which first message a lead belongs to. Australia wins over IFV, IFV over LinkedIn, LinkedIn over GTV. */
-export function t1GroupOf(l: Pick<LeadRow, 'visa_type' | 'tags' | 'created_by'>): 'aus' | 'ifv' | 'linkedin' | 'gtv' {
+/**
+ * Which first message a lead belongs to. Australia wins over IFV, IFV over GTV. A lead added
+ * by hand gets none, because every one of them asks for a CV (Shailen, 22 Dec 2026); only
+ * the LinkedIn messages, which ask for nothing, still go to those tagged LinkedIn.
+ */
+export function t1GroupOf(l: Pick<LeadRow, 'visa_type' | 'tags' | 'created_by'>): 'aus' | 'ifv' | 'linkedin' | 'gtv' | 'manual' {
+  if (isManualLead(l) && (isAustraliaLead(l.tags) || isIfvLead(l.visa_type) || !isLinkedInLead(l))) return 'manual';
   if (isAustraliaLead(l.tags)) return 'aus';
   if (isIfvLead(l.visa_type)) return 'ifv';
   return isLinkedInLead(l) ? 'linkedin' : 'gtv';
@@ -153,6 +157,8 @@ export function leadsForT1Rule<L extends LeadRow>(ruleKey: string, leads: L[], h
     && (h.ok || /delivery unknown/.test(h.error || '')));
   const ids = new Set(elsewhere.map((h) => h.lead_id).filter(Boolean) as string[]);
   const phones = new Set(elsewhere.map((h) => h.phone_e164));
+  // The same person added by hand and through an ad at once: by hand wins.
+  for (const l of leads) if (t1GroupOf(l) === 'manual') { const p = toE164(l.phone); if (p) phones.add(p); }
   return leads.filter((l) => {
     if (t1GroupOf(l) !== want || ids.has(l.id)) return false;
     const phone = toE164(l.phone);

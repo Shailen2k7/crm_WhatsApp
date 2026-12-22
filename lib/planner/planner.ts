@@ -186,7 +186,7 @@ type Lead = {
   eligibility: string | null; eligibility_source: string | null; profile_received: boolean | null;
   tags: string[] | null; source: string | null; created_at: string; updated_at: string | null;
   industry: string | null; intake: Record<string, unknown> | null; profile_text: string | null; cv_path: string | null;
-  last_note_at: string | null; is_spotlight: boolean | null; email: string | null;
+  last_note_at: string | null; is_spotlight: boolean | null; email: string | null; created_by: string | null;
 };
 type Conv = { id: string; lead_id: string; phone_e164: string; last_inbound_at: string | null; last_message_at: string | null; last_direction: string | null; spotlight: boolean | null };
 type Msg = { conversation_id: string; direction: 'in' | 'out'; body: string | null; template_name: string | null; created_at: string; sent_by: string | null; media_type: string | null; template_values: { ai?: boolean } | null; status: string | null };
@@ -232,7 +232,7 @@ export async function runPlanner(opts: { admin: SupabaseClient; now?: number; de
   const leads: Lead[] = [];
   for (let from = 0; from < 10_000; from += 1000) {
     const { data, error } = await admin.from('leads')
-      .select('id, full_name, phone, visa_type, stage, eligibility, eligibility_source, profile_received, tags, source, created_at, updated_at, industry, intake, profile_text, cv_path, last_note_at, is_spotlight, email')
+      .select('id, full_name, phone, visa_type, stage, eligibility, eligibility_source, profile_received, tags, source, created_at, updated_at, industry, intake, profile_text, cv_path, last_note_at, is_spotlight, email, created_by')
       .eq('workspace_id', ws).eq('is_sample', false).is('retired_at', null).in('stage', OPEN_STAGES)
       .gte('created_at', new Date(now - POOL_AGE_MS).toISOString()).order('created_at', { ascending: false }).range(from, from + 999);
     if (error) throw new Error(error.message);
@@ -336,6 +336,7 @@ export async function runPlanner(opts: { admin: SupabaseClient; now?: number; de
     const lines = [
       `[L${i + 1}] ${l.full_name || 'Unknown'} · ${indianMobile(c.phone_e164) ? 'Indian mobile' : `number ${c.phone_e164.slice(0, 3)}…`}${l.email ? '' : ' · no email on file'}`,
       `Interest: ${australia ? `Australian PR (Australia check: ${(l.tags || []).find((t) => t.startsWith('aus_')) || 'not assessed yet'})` : /ifv|innovator/i.test(l.visa_type || '') ? 'UK Innovator Founder Visa' : 'UK Global Talent Visa'}; field on the form: ${l.industry || 'not given'}; source ${l.source || 'unknown'}; tags ${(l.tags || []).join(', ') || 'none'}; added ${ago(l.created_at, now)}.`,
+      l.created_by ? 'ADDED BY HAND by the team, who already know them: never ask for a CV or profile.' : '',
       form ? `Form answers: ${form}.` : 'Form answers: none.',
       `CRM stage ${l.stage}; eligibility ${ELIGIBILITY_LABEL(l)}; CV received: ${profileSeen ? 'yes' : 'no'}; LinkedIn shared: ${linkedin ? 'yes' : 'no'}${l.is_spotlight || c.spotlight ? '; starred by the team' : ''}.`,
       l.profile_text ? `Profile notes: ${short(l.profile_text, 260)}` : '',

@@ -142,6 +142,7 @@ export const SETTLE = {
   optedOut: 'stopped — opted out (STOP)',
   ifv: 'stopped — IFV lead: the GTV T1 is never sent to IFV leads',
   australia: 'stopped — Australia lead: the GTV chase is never sent to Australia leads',
+  manual: 'stopped — added by hand: no CV request',
   t1Failed: (code: string) => `stopped — T1 was never delivered (Meta error ${code}), nothing to follow up`,
   ecosystem: 'stopped — refused by Meta 3 times, after a 4-day and a 10-day pause',
 } as const;
@@ -181,6 +182,8 @@ export interface PersonFacts {
   visaType: string | null;
   /** Australia campaign lead: the GTV chase is never sent to them (Shailen, 14 Dec 2026). */
   australia?: boolean;
+  /** Added by hand in the CRM: every step here asks for a CV, so none goes (Shailen, 22 Dec 2026). */
+  manual?: boolean;
   suppressed: boolean;
   ecosystem: { stopped: boolean; pausedUntil: string | null } | null;
 }
@@ -356,6 +359,7 @@ export function planChase(input: ChasePlanInput): ChasePlan {
       if (f.stage && HUMAN_STAGES.has(f.stage)) { settle(key, SETTLE.stage(f.stage)); continue; }
       if (f.spotlight) { settle(key, SETTLE.spotlight); continue; }
       if (f.suppressed) { settle(key, SETTLE.optedOut); continue; }
+      if (f.manual) { settle(key, SETTLE.manual); continue; }
       if (isIfvLead(f.visaType)) { settle(key, SETTLE.ifv); continue; }
       if (f.australia) { settle(key, SETTLE.australia); continue; }
       if (lastAttemptFail.code !== '131049') {
@@ -410,7 +414,7 @@ export function planChase(input: ChasePlanInput): ChasePlan {
         // Only people the stop checks would still let through are "waiting".
         const stopped = (f.lastInboundMs !== null && f.lastInboundMs > t1.sentAtMs)
           || (f.lastTeamOutMs !== null && f.lastTeamOutMs > Math.max(t1.sentAtMs, activatedAtMs))
-          || (!!f.stage && HUMAN_STAGES.has(f.stage)) || !!f.spotlight || f.suppressed || !!f.ecosystem?.stopped || (gtv && !!f.australia);
+          || (!!f.stage && HUMAN_STAGES.has(f.stage)) || !!f.spotlight || f.suppressed || !!f.manual || !!f.ecosystem?.stopped || (gtv && !!f.australia);
         if (!stopped) upcoming.push({ key, phoneE164: t1.phoneE164, leadId: t1.leadId, name: f.name, dueMs, wait: 'off' });
         chainOk = false; break;
       }
@@ -437,6 +441,10 @@ export function planChase(input: ChasePlanInput): ChasePlan {
       }
       if (f.suppressed) {
         settles.push({ key, phoneE164: t1.phoneE164, leadId: t1.leadId, reason: SETTLE.optedOut });
+        chainOk = false; break;
+      }
+      if (f.manual) {
+        settles.push({ key, phoneE164: t1.phoneE164, leadId: t1.leadId, reason: SETTLE.manual });
         chainOk = false; break;
       }
       if (gtv && f.australia) {

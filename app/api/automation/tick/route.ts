@@ -13,7 +13,7 @@ import {
 } from '@/lib/automation/run-context';
 import { acquireTickLock, releaseTickLock, NURTURE_LOCK_KEY, CHASE_LOCK_KEY, COLD_LOCK_KEY, COMMUNITY_LOCK_KEY, MEETINGS_LOCK_KEY } from '@/lib/automation/lock';
 import {
-  planFirstMessages, RECENT_WINDOW_HOURS, MAX_ATTEMPTS, T1_KEY, T1_AUS_KEY, T1_KEYS, T1_LINKEDIN_KEY, LINKEDIN_SECOND_TEMPLATE, MANUAL_LEAD_HOLD_MS, isIfvLead, isAustraliaLead, leadsForT1Rule,
+  planFirstMessages, RECENT_WINDOW_HOURS, MAX_ATTEMPTS, T1_KEY, T1_AUS_KEY, T1_KEYS, T1_LINKEDIN_KEY, LINKEDIN_SECOND_TEMPLATE, isIfvLead, isAustraliaLead, leadsForT1Rule,
   type HistoryRow, type Job, type LeadRow,
 } from '@/lib/automation/first-message';
 import {
@@ -258,10 +258,8 @@ export async function POST(req: NextRequest) {
       const plan = planFirstMessages({
         now,
         rule: { activated_at: rule.activated_at, delay_seconds: rule.delay_seconds },
-        // A lead added by hand waits a few minutes for the GTV T1: Prateek may tag it "LinkedIn lead" just after.
-        leads: leadsForT1Rule(rule.key, rule.key === T1_KEY
-          ? wsLeads.filter((l) => !(l.created_by && now - new Date(l.created_at).getTime() < MANUAL_LEAD_HOLD_MS))
-          : wsLeads, wsHistory),
+        // Leads added by hand get no CV request at all (lib/manual-leads.ts).
+        leads: leadsForT1Rule(rule.key, wsLeads, wsHistory),
         convs: [],
         history: wsHistory.filter((h) => h.automation_key === rule.key),
         suppressedPhones: new Set(suppressed.filter((s) => s.workspace_id === ws).map((s) => s.phone_e164)),

@@ -247,7 +247,7 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
   const [msgRes, leadRes, suppRes] = await Promise.all([
     admin.from('relay_messages').select(MSG_COLS).eq('conversation_id', conv.id).order('created_at', { ascending: false }).limit(60),
     conv.lead_id
-      ? admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source, tags').eq('id', conv.lead_id).maybeSingle()
+      ? admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source, tags, created_by').eq('id', conv.lead_id).maybeSingle()
       : Promise.resolve({ data: null, error: null }),
     admin.from('relay_suppressions').select('id').eq('workspace_id', ws).eq('phone_e164', conv.phone_e164).limit(1),
   ]);
@@ -462,7 +462,7 @@ async function carryOut(
 
   let lead = known?.lead ?? null;
   if (!known && conv.lead_id) {
-    const { data } = await admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source, tags').eq('id', conv.lead_id).maybeSingle();
+    const { data } = await admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source, tags, created_by').eq('id', conv.lead_id).maybeSingle();
     lead = (data as LeadFacts | null) ?? null;
   }
   const name = nameOf(lead, conv.phone_e164);
@@ -1086,6 +1086,7 @@ async function buildQualifyQueue(run: Run, cap: number): Promise<QualifyItem[]> 
   for (let from = 0; from < 8000; from += 1000) {
     const { data, error } = await admin.from('leads')
       .select('id, full_name, visa_type, tags, eligibility, eligibility_source, stage, created_at')
+      .is('created_by', null)                                    // added by hand: never asked for a CV or profile
       .eq('workspace_id', ws).eq('is_sample', false).is('retired_at', null).not('profile_received', 'is', true)
       .in('stage', ['cold', 'not_responding'])
       .gte('created_at', new Date(now - QUALIFY_MAX_AGE_MS).toISOString()).lte('created_at', new Date(now - QUALIFY_MIN_AGE_MS).toISOString())
@@ -1320,7 +1321,7 @@ async function sendFollowUps(run: Run): Promise<void> {
 
     const [state, leadRes, suppRes, meetings] = await Promise.all([
       loadState(admin, ws, id),
-      conv.lead_id ? admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source, retired_at, industry, tags').eq('id', conv.lead_id).maybeSingle() : Promise.resolve({ data: null }),
+      conv.lead_id ? admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source, retired_at, industry, tags, created_by').eq('id', conv.lead_id).maybeSingle() : Promise.resolve({ data: null }),
       admin.from('relay_suppressions').select('id').eq('workspace_id', ws).eq('phone_e164', conv.phone_e164).limit(1),
       meetingsFor(admin, ws, { leadId: conv.lead_id, phoneE164: conv.phone_e164, email: null }),
     ]);

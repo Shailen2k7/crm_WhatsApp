@@ -10,6 +10,7 @@
 // (A raw '+91…' in a hand-built query string decodes as a space and silently
 // matches nothing — that is how an old backfill re-chased 113 people.)
 // =============================================================================
+import { isManualLead } from '@/lib/manual-leads';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   CHASE_HORIZON_DAYS, GTV_TRACK, trackKeys, type ChaseTrack,
@@ -210,12 +211,12 @@ export async function loadChaseFacts(
   });
 
   const leadIds = wantedLeadIds;
-  const leadInfo = new Map<string, { full_name: string | null; visa_type: string | null; stage: string | null; is_spotlight: boolean | null; tags: string[] | null }>();
-  type LeadRow = { id: string; full_name: string | null; visa_type: string | null; stage: string | null; is_spotlight: boolean | null; tags: string[] | null };
+  const leadInfo = new Map<string, { full_name: string | null; visa_type: string | null; stage: string | null; is_spotlight: boolean | null; tags: string[] | null; created_by: string | null }>();
+  type LeadRow = { id: string; full_name: string | null; visa_type: string | null; stage: string | null; is_spotlight: boolean | null; tags: string[] | null; created_by: string | null };
   const [eco] = await Promise.all([
     ecosystemStatesByConv(admin, convIds, now),
     inParallel(chunk(leadIds, 100), async (ids) => {
-      const { data, error } = await admin.from('leads').select('id, full_name, visa_type, stage, is_spotlight, tags').in('id', ids);
+      const { data, error } = await admin.from('leads').select('id, full_name, visa_type, stage, is_spotlight, tags, created_by').in('id', ids);
       if (error) throw new Error(`chase leads: ${error.message}`);
       for (const l of (data || []) as LeadRow[]) leadInfo.set(l.id, l);
     }),
@@ -270,6 +271,7 @@ export async function loadChaseFacts(
       name: lead?.full_name ?? null,
       visaType: lead?.visa_type ?? null,
       australia: (lead?.tags || []).includes('australia'),
+      manual: isManualLead(lead),
       suppressed: mine.some((c) => suppressedSet.has(c.phone_e164)) || suppressedSet.has(t1.phoneE164),
       ecosystem: ecoStates.length ? {
         stopped: ecoStates.some((e) => e.stopped),

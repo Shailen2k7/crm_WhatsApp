@@ -15,6 +15,7 @@ import { CALL_TIMEOUT_MS, type RunContext } from '@/lib/automation/run-context';
 import { RELAY_BUCKET } from '@/lib/files';
 import { headerDocAt, templateHeaderDoc } from '@/lib/template-header';
 import { clientBlock } from '@/lib/clients';
+import { manualLeadBlock } from '@/lib/manual-leads';
 
 export function firstNameOf(fullName: string | null | undefined): string {
   const n = (fullName || '').trim().split(/\s+/)[0];
@@ -69,6 +70,10 @@ export async function sendTemplateToLead(
     tplRow = data as TplRow;
     ctx?.cache.set(cacheKey, tplRow);
   }
+
+  // Nor a CV request to someone the team added by hand.
+  const manual = await manualLeadBlock(admin, conversationId, templateName, tplRow?.body);
+  if (manual) return { ok: false, messageId: null, error: manual, timedOut: false };
 
   let values = pad(tplRow?.variable_count ?? 0);
   const renderBody = (vals: string[]) =>

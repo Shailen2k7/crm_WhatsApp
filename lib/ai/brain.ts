@@ -6,6 +6,7 @@
 // happen: anything outside the rules becomes "hand to a human" instead of a
 // message. The engine only ever acts on a checked decision.
 // =============================================================================
+import { isManualLead } from '@/lib/manual-leads';
 import Anthropic from '@anthropic-ai/sdk';
 import { ALLOWED_LINK_HOSTS, PLAYBOOK } from './playbook';
 import type { MeetingLite, SlotList } from './booking';
@@ -36,6 +37,8 @@ export interface LeadFacts {
   id: string; full_name: string | null; stage: string | null; visa_type: string | null;
   eligibility: string | null; email: string | null; source: string | null;
   tags?: string[] | null;
+  /** Set when the team added them by hand (lib/manual-leads.ts). */
+  created_by?: string | null;
 }
 
 export interface ChatFile { name: string; text?: string; pdfBase64?: string; imageBase64?: string; mime?: string }
@@ -210,6 +213,7 @@ export function buildPrompt(ctx: ChatContext): Anthropic.Beta.BetaContentBlockPa
       ? `Australia lead: YES. They came from Migrizo's Australian PR ad campaign: follow "# Australia leads" in your instructions, never a verdict. Your route so far: ${ctx.state.ausRoute ? `${ctx.state.ausRoute} (${AUS_ROUTE_LABEL[ctx.state.ausRoute]})` : 'not set yet'}. Guide images already sent: ${(ctx.state.ausGuides || []).join(', ') || 'none'}.`
       : '',
     lead ? `In the CRM: stage "${lead.stage || 'none'}", interested in ${ctx.australia ? 'Australian PR' : /ifv|innovator/i.test(lead.visa_type || '') ? 'the Innovator Founder Visa' : 'the Global Talent Visa'}, source ${lead.source || 'unknown'}.` : 'Not in the CRM yet.',
+    isManualLead(lead) ? 'ADDED BY HAND: the team put this person in the CRM themselves and already knows them. Never ask them for a CV, resume, LinkedIn or a profile summary, whatever the journey below says (Shailen\'s rule, 22 Dec 2026). Answer what they ask and offer the free call with Shailen; if they ask whether they qualify and there is no verdict, say Shailen will go through it with them on the call. If they send a CV on their own, assess it as usual.' : '',
     `Email on file: ${lead?.email || emailInChat || ''}`,
     `Verdict already given in this chat: ${already || 'none yet'}.`,
     ...Object.entries(state.others || {}).map(([who, v]) => `Verdict already given for their ${who}: ${v.verdict}.`),
@@ -218,7 +222,7 @@ export function buildPrompt(ctx: ChatContext): Anthropic.Beta.BetaContentBlockPa
     `Booking link already sent: ${ctx.messages.some((m) => m.direction === 'out' && /crm\.migrizo\.com\/book/.test(m.body || '')) ? 'yes' : 'no'}.`,
     `Call booked: ${upcoming.length ? upcoming.map((m) => describeSlot(m.starts_at, ctx.phoneE164)).join('; ') : 'none'}.`,
     // Charlotte's rule (Shailen, 21 Dec 2026): a booked call needs their profile first.
-    upcoming.length && !['eligible', 'highly_eligible'].includes(lead?.eligibility || '') && !already && !ctx.files.length
+    upcoming.length && !isManualLead(lead) && !['eligible', 'highly_eligible'].includes(lead?.eligibility || '') && !already && !ctx.files.length
       && !ctx.messages.some((m) => m.direction === 'in' && /linkedin\.com\/(in|pub)\//i.test(m.body || ''))
       ? 'Their booked call needs their profile first (Shailen\'s rule): their LinkedIn profile is required to keep the call. If they cannot share LinkedIn or a CV, ask their industry, current job role and years of experience; that is enough. Never cancel or move the call yourself: the team decides 3 hours before the call.'
       : '',
@@ -426,6 +430,7 @@ export function checkDecision(d: Decision, ctx: ChatContext): Checked {
       || quickAnswer(ctx.messages).answered
       || ctx.messages.filter((m) => m.direction === 'in' && !/filled (in|out) your form/i.test(m.body || '')).map((m) => m.body || '').join(' ').length > (other ? 40 : 100);
     if (!hasProfile && !NO_CV_VERDICTS.includes(d.verdict)) {
+      if (isManualLead(ctx.lead)) return reviewCall();                         // added by hand: never asked for a CV
       return instead(`Could you please share ${other ? `your ${other}'s` : 'your'} updated CV here${first ? `, ${first}` : ''}? A PDF works best, or a short summary of ${other ? 'their' : 'your'} current role, field, years of experience and qualifications.`,
         'No CV or written profile yet: asked for it instead of a verdict.');
     }
