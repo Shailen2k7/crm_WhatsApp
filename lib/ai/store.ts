@@ -79,7 +79,9 @@ export interface AiState {
 export const freshState = (): AiState => ({ status: 'active', log: [] });
 
 export interface HoldEntry { at: string; reason: string; name: string; phone: string }
-export interface FollowUpEntry { since: string; step: number; lastAt?: string; fails?: number; name: string; phone: string; leadId: string | null }
+export interface FollowUpEntry {
+  /** When this person was last looked at and could not be sent to yet; others go first for a while. */
+  checkedAt?: string; since: string; step: number; lastAt?: string; fails?: number; name: string; phone: string; leadId: string | null }
 export interface ActivityEntry { at: string; conversationId: string; name: string; kind: string; note: string }
 export interface AiIndex {
   holds: Record<string, HoldEntry>;
@@ -99,6 +101,8 @@ export interface AiIndex {
   aiCallsDone?: Record<string, string>;
   /** Oliver's chase requests already taken (lib/planner/act.ts → "oliver_chase"): chat id → request time. */
   oliverTaken?: Record<string, string>;
+  /** When not-eligible leads still in Cold / Not responding were last moved to Junk. */
+  junkSweptAt?: string;
 }
 const emptyIndex = (): AiIndex => ({ holds: {}, followUps: {}, activity: [] });
 const ACTIVITY_KEEP = 300;

@@ -16,7 +16,7 @@ import {
   type HistoryRow, type Job, type LeadRow,
 } from '@/lib/automation/first-message';
 import {
-  planChase, chaseCandidates, CHASE_MAX_ATTEMPTS, GTV_TRACK, AUS_TRACK,
+  planChase, chaseCandidates, CHASE_MAX_ATTEMPTS, GTV_TRACK, AUS_TRACK, AUS_ANSWERED,
   type AnyChaseKey, type ChaseJob, type ChaseTrack,
 } from '@/lib/automation/follow-up';
 import { loadChaseRules, loadChaseFacts } from '@/lib/automation/chase-data';
@@ -342,7 +342,7 @@ export async function POST(req: NextRequest) {
           if (!dryRun) {
             await admin.from('relay_automation_sent').insert({
               workspace_id: ws, automation_key: rule.key, lead_id: j.leadId, phone_e164: j.phoneE164,
-              method: 'skipped', ok: false, error: 'stopped — they wrote to us; the assistant answers Australia chats', attempts: MAX_ATTEMPTS,
+              method: 'skipped', ok: false, error: AUS_ANSWERED, attempts: MAX_ATTEMPTS,
             });
           }
         }

@@ -32,7 +32,7 @@ import {
 import type { RunContext } from '@/lib/automation/run-context';
 import { agentNote } from '@/lib/team/notes';
 import { loadPlanner, loadDecisions, entriesOf, type IdxEntry, type PlanDecision } from './planner';
-import { handToRiya, riyaAuto, type RiyaAsk } from '@/lib/team/riya';
+import { handToRiya, riyaAuto, agentQueuedToday, type RiyaAsk } from '@/lib/team/riya';
 
 export const OLIVER_CHASE_KEY = 'oliver_chase';
 const ACTING = new Set(['chase', 'send_template', 'qualify', 'ai_call']);
@@ -41,6 +41,8 @@ const PER_RUN = 10;
 const STALE_AFTER_DUE = 3 * DAY;
 /** A step that could not go (a 20-hour gap, Meta's limit…) is tried again after this. */
 const RETRY_MS = 3 * HOUR;
+/** Riya's profile and Australia scripts went live in the CRM at this moment (21 Dec 2026, 18:36 IST). */
+const RIYA_SCRIPTS_AT = Date.parse('2026-12-21T13:06:00Z');
 
 export interface OliverAct { at: string; leadId: string; conv: string; name: string; action: string; to: string; text: string; shadow: boolean; ok: boolean }
 export interface OliverStore {
@@ -70,9 +72,19 @@ export async function runOliver(opts: {
   if (hour < 10 || hour >= 19) { report.skipped.push('outside 10am–7pm IST'); return finish(); }
 
   // 1. Oliver's due steps, best first.
-  const planner = await loadPlanner(admin, ws);
+  const [planner, callRow, riyaNow, riyaUsed] = await Promise.all([
+    loadPlanner(admin, ws),
+    admin.from('ai_call_settings').select('agent_synced_at').eq('workspace_id', ws).maybeSingle(),
+    riyaAuto(admin, ws), agentQueuedToday(admin, ws, now),
+  ]);
+  // Riya's profile and Australia scripts reach her only when "Update agent" is pressed in
+  // the CRM. Until then she would pitch a call to someone whose profile nobody has seen.
+  const scriptLive = ms((callRow.data as { agent_synced_at: string | null } | null)?.agent_synced_at) >= RIYA_SCRIPTS_AT;
+  const riyaFull = riyaNow.enabled && riyaUsed >= riyaNow.cap;                     // her day is full: the other steps go first
+  if (live && !scriptLive) report.skipped.push('Riya\'s profile calls wait: press "Update agent" on the CRM AI Calls page');
   const due = entriesOf(planner)
     .filter((e) => ACTING.has(e.action) && o.done[e.leadId] !== e.at)
+    .filter((e) => !(live && e.action === 'ai_call' && (riyaFull || (!scriptLive && e.group === 'C_no_cv'))))
     .filter((e) => { const at = e.atMs + e.inDays * DAY; return at <= now && now - at < STALE_AFTER_DUE; })
     .filter((e) => !o.tried[e.leadId] || now - ms(o.tried[e.leadId].at) > RETRY_MS)
     .sort((a, b) => rankP(a) - rankP(b) || a.atMs - b.atMs);
@@ -92,7 +104,7 @@ export async function runOliver(opts: {
   let chase: Record<string, ChaseAsk> = {};
   try { chase = (JSON.parse((chaseRow.data as { value: string } | null)?.value || '{}') as { items?: Record<string, ChaseAsk> }).items || {}; } catch { chase = {}; }
   let chaseChanged = false;
-  const asks: (RiyaAsk & { d: PlanDecision })[] = [];
+  let asks: (RiyaAsk & { d: PlanDecision })[] = [];
   const at = new Date(now).toISOString();
   const record = (d: PlanDecision, action: string, text: string, ok: boolean, shadow = !live) => {
     o.done[d.leadId] = d.at; delete o.tried[d.leadId];
@@ -173,6 +185,10 @@ export async function runOliver(opts: {
 
   // Riya's calls: "book" calls go whenever hand-overs to Riya are on (as before 21 Dec);
   // "profile" calls only when Oliver's own switch is on too.
+  if (live && !scriptLive) {
+    for (const a of asks.filter((x) => x.purpose !== 'book')) later(a.d, 'Riya\'s script needs "Update agent" first');
+    asks = asks.filter((x) => x.purpose === 'book');
+  }
   if (asks.length) {
     const go = asks.filter((a) => riya.enabled && (a.purpose === 'book' || live));   // profile and Australia calls only when Oliver is live
     for (const a of asks.filter((x) => !go.includes(x))) {

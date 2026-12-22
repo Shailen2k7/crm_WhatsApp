@@ -354,7 +354,8 @@ export function statusFromEvent(eventType: string | undefined): 'sent' | 'delive
 /** Interakt's media content types → our media_type enum. */
 export function mediaTypeFrom(contentType: string | undefined | null): 'image' | 'document' | 'audio' | 'video' | 'sticker' | null {
   const t = (contentType || '').toLowerCase();
-  if (t === 'image') return 'image';
+  // A file's own type counts too: a JPG or PNG sent as a Document is refused.
+  if (t === 'image' || t === 'image/jpeg' || t === 'image/jpg' || t === 'image/png') return 'image';
   if (t === 'document' || t === 'file') return 'document';
   if (t === 'audio' || t === 'voice') return 'audio';
   if (t === 'video') return 'video';

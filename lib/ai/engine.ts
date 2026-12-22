@@ -41,7 +41,7 @@ import {
 import { loadLearned, learnedBlock } from './learned';
 import { applyAus } from '@/lib/aus/james';
 import { NOT_ELIGIBLE_MESSAGE, DOCTOR_ROUTE_MESSAGE, DENTIST_ROUTE_MESSAGE } from './playbook';
-import {
+import { type FollowUpEntry,
   loadConfig, loadIndex, loadState, loadStates, record, saveIndex, saveState,
   type AiConfig, type AiIndex, type AiState, type PlanStep, type Verdict,
 } from './store';
@@ -209,6 +209,7 @@ export async function runAssistant(opts: {
     // 3. Housekeeping, when there is time left.
     if (ctx.hasTime()) await releaseHolds(run).catch((e) => { report.errors.push(`holds: ${e instanceof Error ? e.message : 'failed'}`); });
     if (ctx.hasTime() && config.followUps) await enrolEligible(run).catch((e) => { report.errors.push(`enrol: ${e instanceof Error ? e.message : 'failed'}`); });
+    if (ctx.hasTime()) await junkNotEligible(run).catch((e) => { report.errors.push(`junk: ${e instanceof Error ? e.message : 'failed'}`); });
     if (ctx.hasTime()) await runQualifier(run).catch((e) => { report.errors.push(`qualifier: ${e instanceof Error ? e.message : 'failed'}`); });
     if (ctx.hasTime() && config.followUps) await enrolFromOliver(run).catch((e) => { report.errors.push(`oliver: ${e instanceof Error ? e.message : 'failed'}`); });
     if (ctx.hasTime() && config.followUps) await enrolLinkedIn(run).catch((e) => { report.errors.push(`linkedin: ${e instanceof Error ? e.message : 'failed'}`); });
@@ -499,6 +500,8 @@ async function carryOut(
       }
       const timedOut = await stamp(id, r);
       step.status = r.ok ? 'done' : timedOut ? 'unknown' : 'failed';
+      // A guide picture is an extra: his reply already went, so the chat carries on without it.
+      if (!r.ok && !timedOut && step.kind === 'media' && step.path.startsWith('aus-guides/') && sentAny) { await save(); continue; }
       if (!r.ok && !timedOut) return fail(`A message could not be sent (${r.code || 'unknown'}${r.detail ? `: ${r.detail.slice(0, 120)}` : ''}).`);
       sentAny = true;
       await save();
@@ -708,6 +711,53 @@ async function inChunks<T>(ids: string[], size: number, read: (chunk: string[]) 
  * Highly eligible first. Never someone who said no (fee, not interested, not now),
  * someone a human switched the assistant off for, or someone already chased.
  */
+const JUNK_SWEEP_MS = 15 * 60_000;
+/**
+ * NOT ELIGIBLE → JUNK, whoever said so (Shailen, 22 Dec 2026). The assistant's own GTV
+ * verdict already moves the lead; a verdict set by the team in the CRM, an older one from
+ * the chat, and an Australia "not a fit" did not. Only from Cold / Not responding.
+ * Left alone: Australia leads who are only not eligible for GTV, doctors, IFV leads,
+ * anyone with a call coming up, and anyone the team once took back out of Junk.
+ */
+export async function pickJunk(admin: Admin, ws: string, now: number): Promise<{ id: string; full_name: string | null; stage: string; aus: boolean }[]> {
+  type L = { id: string; full_name: string | null; stage: string; eligibility: string | null; tags: string[] | null; visa_type: string | null };
+  const cols = 'id, full_name, stage, eligibility, tags, visa_type';
+  const open = ['cold', 'not_responding'];
+  const [gtv, aus] = await Promise.all([
+    admin.from('leads').select(cols).eq('workspace_id', ws).eq('eligibility', 'not_eligible').in('stage', open).is('retired_at', null).limit(300),
+    admin.from('leads').select(cols).eq('workspace_id', ws).contains('tags', ['aus_not_fit']).in('stage', open).is('retired_at', null).limit(300),
+  ]);
+  if (gtv.error || aus.error) throw new Error((gtv.error || aus.error)!.message);
+  const all = new Map([...((gtv.data || []) as L[]), ...((aus.data || []) as L[])].map((l) => [l.id, l]));
+  const picks = [...all.values()].filter((l) => {
+    const tags = l.tags || [];
+    if (tags.includes('aus_not_fit')) return true;
+    return !tags.includes('australia') && !tags.includes(DOCTOR_TAG) && !/ifv|innovator/i.test(l.visa_type || '');
+  });
+  if (!picks.length) return [];
+  const ids = picks.map((l) => l.id);
+  const [back, calls] = await Promise.all([
+    inChunks<{ lead_id: string }>(ids, 100, (c) => admin.from('activity').select('lead_id').in('lead_id', c).eq('action', 'moved_stage').eq('meta->>from', 'junk')),
+    inChunks<{ lead_id: string }>(ids, 100, (c) => admin.from('meetings').select('lead_id').in('lead_id', c).eq('status', 'upcoming').gte('starts_at', new Date(now).toISOString())),
+  ]);
+  const keep = new Set([...back, ...calls].map((r) => r.lead_id));
+  return picks.filter((l) => !keep.has(l.id)).map((l) => ({ id: l.id, full_name: l.full_name, stage: l.stage, aus: (l.tags || []).includes('aus_not_fit') }));
+}
+
+async function junkNotEligible(run: Run): Promise<void> {
+  const { admin, durable, ws, now, idx } = run;
+  if (now - ms(idx.junkSweptAt) < JUNK_SWEEP_MS) return;
+  idx.junkSweptAt = new Date(now).toISOString();
+  const picks = (await pickJunk(admin, ws, now)).slice(0, 60);
+  for (const l of picks) {
+    if (!run.ctx.hasTime()) return;
+    const { data } = await durable.from('leads').update({ stage: 'junk' }).eq('id', l.id).eq('stage', l.stage).select('id');
+    if (!data?.length) continue;
+    await durable.from('activity').insert({ workspace_id: ws, user_id: run.aiUser, lead_id: l.id, action: 'moved_stage', meta: { from: l.stage, to: 'junk' } });
+    idx.activity.push({ at: idx.junkSweptAt, conversationId: '', name: l.full_name || 'Lead', kind: 'moved to junk', note: l.aus ? 'Not a fit for any Australia route.' : 'Not eligible for the Global Talent Visa.' });
+  }
+}
+
 async function enrolEligible(run: Run): Promise<void> {
   const { admin, ws, now, idx, ctx } = run;
   const today = istDay(now);
@@ -1113,6 +1163,39 @@ async function enrolLinkedIn(run: Run): Promise<void> {
   idx.activity = idx.activity.slice(-300);
 }
 
+/** Someone looked at and not sent to is left alone this long, so nobody blocks the queue. */
+const FOLLOW_UP_RECHECK_MS = 3 * 3_600_000;
+/**
+ * Who is looked at on this run (22 Dec 2026). It used to be the first five due people in
+ * the list; when those five could not be sent to (a template not approved yet, Meta's
+ * pause), the same five came up on every run and nobody behind them was ever reached.
+ * Now people who cannot go are passed over: highly eligible first, then the newest.
+ */
+export async function pickFollowUps(run: Pick<Run, 'admin' | 'ws' | 'now' | 'idx'>, gap: (step: number) => number): Promise<[string, FollowUpEntry][]> {
+  const { admin, ws, now, idx } = run;
+  const dueAll = Object.entries(idx.followUps).filter(([, f]) =>
+    now - Math.max(ms(f.since), ms(f.lastAt)) >= gap(f.step) && now - ms(f.checkedAt) >= FOLLOW_UP_RECHECK_MS);
+  if (!dueAll.length) return [];
+  const { data: tpl } = await admin.from('relay_templates').select('name').eq('workspace_id', ws).in('name', FOLLOW_UP_TEMPLATES);
+  const ready = new Set(((tpl || []) as { name: string }[]).map((t) => t.name));
+  const due = dueAll.filter(([, f]) => f.step >= FOLLOW_UP_TEMPLATES.length || ready.has(FOLLOW_UP_TEMPLATES[f.step]));
+  if (!due.length) return [];
+  const leadIds = [...new Set(due.map(([, f]) => f.leadId).filter(Boolean))] as string[];
+  const [convs, leads] = await Promise.all([
+    inChunks<{ id: string; last_message_at: string | null }>(due.map(([id]) => id), 100, (c) =>
+      admin.from('relay_conversations').select('id, last_message_at').in('id', c)),
+    inChunks<{ id: string; eligibility: string | null }>(leadIds, 100, (c) =>
+      admin.from('leads').select('id, eligibility').in('id', c)),
+  ]);
+  const lastAt = new Map(convs.map((c) => [c.id, ms(c.last_message_at)]));
+  const high = new Set(leads.filter((l) => l.eligibility === 'highly_eligible').map((l) => l.id));
+  const rank = (f: FollowUpEntry) => (f.leadId && high.has(f.leadId) ? 0 : 1);
+  return due
+    .filter(([id, f]) => now - (lastAt.get(id) ?? 0) >= gap(f.step))               // a live conversation is never interrupted
+    .sort(([, a], [, b]) => rank(a) - rank(b) || ms(b.since) - ms(a.since))
+    .slice(0, 8);
+}
+
 async function sendFollowUps(run: Run): Promise<void> {
   const { admin, durable, ws, now, idx, ctx, report } = run;
   const hourIst = istHour(now);
@@ -1122,7 +1205,7 @@ async function sendFollowUps(run: Run): Promise<void> {
   if (idx.followSent.n >= FOLLOW_UP_DAILY_CAP) return;
   const chased = (idx.chased ??= {});
   const gap = (step: number) => FOLLOW_UP_GAPS_MS[Math.min(step, FOLLOW_UP_GAPS_MS.length - 1)];
-  const due = Object.entries(idx.followUps).filter(([, f]) => now - Math.max(ms(f.since), ms(f.lastAt)) >= gap(f.step)).slice(0, 5);
+  const due = await pickFollowUps(run, gap);
   if (!due.length) return;
   const ids = due.map(([id]) => id);
   const oldestSince = new Date(Math.min(...due.map(([, f]) => ms(f.since)))).toISOString();
@@ -1162,6 +1245,7 @@ async function sendFollowUps(run: Run): Promise<void> {
       await saveState(durable, ws, id, s);
     };
     if (!conv) { delete idx.followUps[id]; continue; }
+    f.checkedAt = at;                                                              // cannot go now: the others get their turn first
 
     // Steps they already got (from the team or earlier) are not repeated.
     while (f.step < FOLLOW_UP_TEMPLATES.length && alreadySent.has(`${id}|${FOLLOW_UP_TEMPLATES[f.step]}`)) f.step += 1;

@@ -97,6 +97,20 @@ export async function loadChaseFacts(
     }
   }
 
+  // Australia: people the assistant answered instead of a1 (see ChaseTrack.answeredReason).
+  const answered = new Set<string>();
+  if (track.answeredReason) {
+    const { data, error } = await admin.from('relay_automation_sent').select('lead_id, phone_e164, sent_at')
+      .eq('workspace_id', ws).eq('automation_key', track.t1Key).eq('ok', false).eq('error', track.answeredReason)
+      .gte('sent_at', sinceIso).limit(2000);
+    if (error) throw new Error(`chase answered: ${error.message}`);
+    for (const r of (data || []) as { lead_id: string | null; phone_e164: string; sent_at: string }[]) {
+      if (t1Rows.has(r.phone_e164)) continue;
+      t1Rows.set(r.phone_e164, { leadId: r.lead_id, phoneE164: r.phone_e164, sentAtMs: new Date(r.sent_at).getTime() });
+      answered.add(r.phone_e164);
+    }
+  }
+
   // ---- the chase rows of THESE people only (at most 4 each) --------------------
   // Bounded by who is in the window (≈ a month of leads + the backfill), never
   // by all-time history: until 24 Oct 2026 this read every chase row ever,
@@ -157,9 +171,12 @@ export async function loadChaseFacts(
   const lastTeamOut = new Map<string, number>();
   const autoFails = new Map<string, { atMs: number; code: string | null }[]>();
   const activatedIso = new Date(activatedAtMs).toISOString();
+  const stepOf = new Map(Object.entries(track.handSent ?? {}).map(([k, t]) => [t as string, k as AnyChaseKey]));
+  const handDone = new Map<string, Map<AnyChaseKey, string>>();   // phone → step → when it went by hand
+  const spoken = new Set<string>();                               // chats where our reply really went out
   await inParallel(chunk(convIds, 100), async (ids) => {
     const [team, fails] = await Promise.all([
-      admin.from('relay_messages').select('conversation_id, created_at')
+      admin.from('relay_messages').select('conversation_id, created_at, template_name, template_values')
         .in('conversation_id', ids).eq('direction', 'out').eq('is_internal', false)
         .not('sent_by', 'is', null).neq('status', 'failed').gte('created_at', activatedIso).limit(2000),
       admin.from('relay_messages').select('conversation_id, created_at, error_code')
@@ -168,8 +185,21 @@ export async function loadChaseFacts(
     ]);
     if (team.error) throw new Error(`chase team: ${team.error.message}`);
     if (fails.error) throw new Error(`chase fails: ${fails.error.message}`);
-    for (const m of (team.data || []) as { conversation_id: string; created_at: string }[]) {
+    for (const m of (team.data || []) as { conversation_id: string; created_at: string; template_name: string | null; template_values: { ai?: boolean } | null }[]) {
       const p = phoneByConv.get(m.conversation_id); if (!p) continue;
+      if (track.answeredReason) {
+        // Australia only: the assistant's own reply is not the team taking over, and
+        // a2, a3 or a4 sent by hand is that step done, so the next one keeps its gap.
+        spoken.add(p);
+        if (m.template_values?.ai === true && !m.template_name) continue;
+        const step = m.template_name ? stepOf.get(m.template_name) : undefined;
+        if (step) {
+          if (!handDone.has(p)) handDone.set(p, new Map());
+          const was = handDone.get(p)!.get(step);
+          if (!was || was < m.created_at) handDone.get(p)!.set(step, m.created_at);
+          continue;
+        }
+      }
       lastTeamOut.set(p, Math.max(lastTeamOut.get(p) ?? 0, new Date(m.created_at).getTime()));
     }
     for (const m of (fails.data || []) as { conversation_id: string; created_at: string; error_code: string | null }[]) {
@@ -197,6 +227,26 @@ export async function loadChaseFacts(
     suppressed = (data || []) as { workspace_id: string; phone_e164: string }[];
   }
   const suppressedSet = new Set(suppressed.filter((x) => x.workspace_id === ws).map((x) => x.phone_e164));
+
+  for (const [phone, steps] of handDone) {
+    for (const [key, at] of steps) {
+      if (history.some((h) => h.phone_e164 === phone && h.automation_key === key)) continue;   // the chase's own record wins
+      history.push({ id: `hand:${phone}:${key}`, automation_key: key, lead_id: null, phone_e164: phone, ok: true, attempts: 1, sent_at: at, error: null });
+    }
+  }
+
+  // Never ask for a CV they already sent, and never "remind" someone nobody answered.
+  if (answered.size) {
+    const ids = convs.filter((c) => answered.has(c.phone_e164)).map((c) => c.id);
+    const docs = await inParallel(chunk(ids, 100), async (part) => {
+      const { data, error } = await admin.from('relay_messages').select('conversation_id')
+        .in('conversation_id', part).eq('direction', 'in').eq('media_type', 'document').limit(2000);
+      if (error) throw new Error(`chase docs: ${error.message}`);
+      return (data || []) as { conversation_id: string }[];
+    });
+    const sentDoc = new Set(docs.flat().map((d) => phoneByConv.get(d.conversation_id)));
+    for (const p of answered) if (sentDoc.has(p) || !spoken.has(p)) t1Rows.delete(p);
+  }
 
   for (const t1 of t1Rows.values()) {
     if (!phoneSet.has(t1.phoneE164)) continue;

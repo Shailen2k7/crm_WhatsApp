@@ -100,7 +100,17 @@ export interface ChaseTrack {
   t1rKey: typeof T1R_KEY | null;
   /** The hand-picked backfill list in relay_settings, or null for none. */
   backfillKey: string | null;
+  /**
+   * AUSTRALIA (22 Dec 2026): someone who wrote first gets the assistant's reply instead of
+   * a1. That reply asks for the CV just like a1 does, so if they never write again they
+   * get a2 → a4 like everyone else. The skip row with this reason is their entry ticket.
+   */
+  answeredReason?: string;
+  /** Step → template: the same template sent by hand counts as that step done. */
+  handSent?: Partial<Record<AnyChaseKey, string>>;
 }
+
+export const AUS_ANSWERED = 'stopped — they wrote to us; the assistant answers Australia chats';
 
 /** T1s older than this are no longer scanned (the chase is long over for them). */
 export const CHASE_HORIZON_DAYS = 30;
@@ -118,6 +128,7 @@ export const AUS_TRACK: ChaseTrack = {
   offsets: { aus_a2: 1 * DAY, aus_a3: 3 * DAY, aus_a4: 7 * DAY },
   gaps: { aus_a2: 1 * DAY, aus_a3: 2 * DAY, aus_a4: 4 * DAY },
   t1rKey: null, backfillKey: null,
+  answeredReason: AUS_ANSWERED, handSent: { aus_a2: 'a2', aus_a3: 'a3', aus_a4: 'a4' },
 };
 /** Every rule key a track reads. */
 export const trackKeys = (t: ChaseTrack): string[] => [...t.steps, ...(t.t1rKey ? [t.t1rKey] : [])];
