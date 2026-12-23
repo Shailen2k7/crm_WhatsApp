@@ -20,7 +20,7 @@ type AusAnswer = { route: AusRoute | 'none'; guide: 'none' | '189_190' | '190' |
 
 export async function applyAus(
   run: AusRun, conv: { id: string; lead_id: string | null }, state: AiState, lead: LeadFacts | null, name: string,
-  aus: AusAnswer, replySteps: PlanStep[] | null, other?: string,
+  aus: AusAnswer, replySteps: PlanStep[] | null, other?: string, /** They answered our Australia message (aus_open1). */ outreach?: boolean,
 ): Promise<void> {
   const at = new Date(run.now).toISOString();
 
@@ -40,7 +40,7 @@ export async function applyAus(
   if (aus.route === 'none' || aus.route === state.ausRoute) return;
   // A wife or husband who fits after the customer did not (22 Dec 2026): the lead is live again.
   const fits = aus.route === '189_190' || aus.route === '190' || aus.route === '858';
-  const revived = fits && (state.ausRoute === 'not_fit' || !!other);
+  const revived = fits && (state.ausRoute === 'not_fit' || !!other || !!outreach);
   if (revived) { state.noChase = undefined; if (run.idx.chased) delete run.idx.chased[conv.id]; }
   state.ausRoute = aus.route;
   state.ausRouteAt = at;

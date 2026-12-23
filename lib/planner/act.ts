@@ -38,8 +38,11 @@ import { handToRiya, riyaAuto, agentQueuedToday, type RiyaAsk } from '@/lib/team
 export const OLIVER_CHASE_KEY = 'oliver_chase';
 const ACTING = new Set(['chase', 'send_template', 'qualify', 'ai_call']);
 const PER_RUN = 10;
-/** A step whose decision is older than this (past its due day) is left for Oliver's next look. */
-const STALE_AFTER_DUE = 3 * DAY;
+/**
+ * A step still waiting for its turn (Riya's 20 calls a day, the daily limit) stays valid this long: since 24 Dec 2026 an
+ * unchanged lead is not read again, and a lead that changed is held back (planner.changed) until Oliver has read it.
+ */
+const STALE_AFTER_DUE = 30 * DAY;
 /** A step that could not go (a 20-hour gap, Meta's limit…) is tried again after this. */
 const RETRY_MS = 3 * HOUR;
 /** Riya's profile and Australia scripts went live in the CRM at this moment (21 Dec 2026, 18:36 IST). */
@@ -49,6 +52,8 @@ export interface OliverAct { at: string; leadId: string; conv: string; name: str
 export interface OliverStore {
   /** leadId → the decision time already carried out (or recorded in trial mode). */
   done: Record<string, string>;
+  /** leadId → when that was, so the saved next step is counted from the day it really went. */
+  when?: Record<string, string>;
   /** leadId → when a step last could not go, and why. */
   tried: Record<string, { at: string; why: string }>;
   log: OliverAct[];
@@ -83,7 +88,9 @@ export async function runOliver(opts: {
   const scriptLive = ms((callRow.data as { agent_synced_at: string | null } | null)?.agent_synced_at) >= RIYA_SCRIPTS_AT;
   const riyaFull = riyaNow.enabled && riyaUsed >= riyaNow.cap;                     // her day is full: the other steps go first
   if (live && !scriptLive) report.skipped.push('Riya\'s profile calls wait: press "Update agent" on the CRM AI Calls page');
+  const changed = new Set(planner.changed || []);
   const due = entriesOf(planner)
+    .filter((e) => !changed.has(e.leadId))
     .filter((e) => ACTING.has(e.action) && o.done[e.leadId] !== e.at)
     .filter((e) => !(live && e.action === 'ai_call' && (riyaFull || (!scriptLive && e.group === 'C_no_cv'))))
     .filter((e) => { const at = e.atMs + e.inDays * DAY; return at <= now && now - at < STALE_AFTER_DUE; })
@@ -108,14 +115,14 @@ export async function runOliver(opts: {
   let asks: (RiyaAsk & { d: PlanDecision })[] = [];
   const at = new Date(now).toISOString();
   const record = (d: PlanDecision, action: string, text: string, ok: boolean, shadow = !live) => {
-    o.done[d.leadId] = d.at; delete o.tried[d.leadId];
+    o.done[d.leadId] = d.at; (o.when ??= {})[d.leadId] = at; delete o.tried[d.leadId];
     o.log.push({ at, leadId: d.leadId, conv: d.convId, name: d.name, action, to: toName[action] || action, text, shadow, ok });
     if (shadow) report.would += 1; else if (ok) report.acted += 1;
     if (!shadow && ok) notes.push(agentNote(durable, ws, d.leadId, action === 'qualify' ? 'Harriet' : 'Oliver', text));
   };
   const notes: Promise<void>[] = [];
   const later = (d: PlanDecision, why: string) => { o.tried[d.leadId] = { at, why }; report.skipped.push(`${d.name}: ${why}`); };
-  const drop = (d: PlanDecision, why: string) => { o.done[d.leadId] = d.at; report.skipped.push(`${d.name}: ${why}`); };
+  const drop = (d: PlanDecision, why: string) => { o.done[d.leadId] = d.at; (o.when ??= {})[d.leadId] = at; report.skipped.push(`${d.name}: ${why}`); };
 
   for (const e of picks) {
     if (!ctx.hasTime()) break;
@@ -125,8 +132,8 @@ export async function runOliver(opts: {
     const d: PlanDecision = { ...full, at: e.at };
     // Australia leads: Lucy sends their messages; Oliver only hands them to Riya (21 Dec 2026).
     if (d.australia && !['ai_call', 'team', 'wait', 'stop', 'reply_now'].includes(d.action)) { drop(d, 'Australia lead: Lucy sends their messages'); continue; }
-    const { data: conv } = await admin.from('relay_conversations').select('id, phone_e164, lead_id').eq('id', d.convId).maybeSingle();
-    const c = conv as { id: string; phone_e164: string; lead_id: string | null } | null;
+    const { data: conv } = await admin.from('relay_conversations').select('id, phone_e164, lead_id, last_message_at').eq('id', d.convId).maybeSingle();
+    const c = conv as { id: string; phone_e164: string; lead_id: string | null; last_message_at: string | null } | null;
     if (!c) { drop(d, 'chat not found'); continue; }
     const person = { leadId: d.leadId, conv: c.id, phone: c.phone_e164, name: d.name };
 
@@ -169,6 +176,8 @@ export async function runOliver(opts: {
           .gte('created_at', new Date(now - 30 * DAY).toISOString()).limit(1),
       ]);
       if ((recent.data || []).length) { drop(d, `already had ${template} in the last 30 days`); continue; }
+      // Anything in the last 20 hours counts, also a template the team sent by hand (no new read is made for those).
+      if (!why && live && now - ms(c.last_message_at) < 20 * HOUR) { later(d, 'a message in the last 20 hours'); continue; }
       if (why) { if (/20 hours|Meta/.test(why)) later(d, why); else drop(d, why); continue; }
       if (!live) { record(d, d.action, `Would send ${template} to ${first(d.name)}. ${short(d.reason, 120)}`, true); continue; }
       if (sendsLeft <= 0) { later(d, `daily limit of ${cap} reached`); continue; }
@@ -222,6 +231,7 @@ export async function runOliver(opts: {
   // Keep the store small.
   const keepIds = new Set(Object.keys(planner.idx));
   for (const k of Object.keys(o.done)) if (!keepIds.has(k)) delete o.done[k];
+  for (const k of Object.keys(o.when || {})) if (!keepIds.has(k)) delete o.when![k];
   for (const [k, v] of Object.entries(o.tried)) if (now - ms(v.at) > 2 * DAY) delete o.tried[k];
   o.log = o.log.slice(-250);
   await Promise.all(notes);

@@ -10,6 +10,7 @@ import { loadAgents, saveAgents, loadRules, RULE, istDay, istHour, type Admin } 
 import { runShowup } from './showup';
 import { runNurture } from './nurture';
 import { runWakeUp, wakeDue } from './wakeup';
+import { runOffers, offersDue } from './offers';
 import { runScreener } from './screener';
 import { coachDue, runCoach } from './coach';
 import { handToRiya, riyaAuto, type RiyaAsk } from '@/lib/team/riya';
@@ -41,6 +42,10 @@ export async function runAgents(opts: { admin: Admin; durable: Admin; ctx: RunCo
       // So does her list of quiet people to wake up: at most one run in three, so if it ever fails the other agents still work.
       try { report.wake = await runWakeUp({ admin, durable, ctx, ws, now, store, rule: rules.get(RULE.nurture), followUps: idx.followUps || {} }); }
       catch (e) { report.wake = { error: e instanceof Error ? e.message : 'failed' }; }
+    } else if (!opts.only && rules.get(RULE.offers)?.enabled && offersDue(store, now) && Math.floor(now / 300_000) % 3 === 1) {
+      // The day's offers list, on a different run than the wake-up list.
+      try { report.offers = await runOffers({ admin, durable, ctx, ws, now, store, rule: rules.get(RULE.offers), followUps: idx.followUps || {} }); }
+      catch (e) { report.offers = { error: e instanceof Error ? e.message : 'failed' }; }
     } else {
       const followUps = idx.followUps || {};
       // CHARLOTTE first: a booking made a minute ago should be asked for LinkedIn on this run.
@@ -78,6 +83,10 @@ export async function runAgents(opts: { admin: Admin; durable: Admin; ctx: RunCo
       if (!opts.only && !wakeDue(store, now) && ctx.hasTime()) {
         try { report.wake = await runWakeUp({ admin, durable, ctx, ws, now, store, rule: rules.get(RULE.nurture), followUps }); }
         catch (e) { report.wake = { error: e instanceof Error ? e.message : 'failed' }; }
+      }
+      if (!opts.only && !offersDue(store, now) && ctx.hasTime()) {
+        try { report.offers = await runOffers({ admin, durable, ctx, ws, now, store, rule: rules.get(RULE.offers), followUps }); }
+        catch (e) { report.offers = { error: e instanceof Error ? e.message : 'failed' }; }
       }
       if (ctx.hasTime()) {
         if (opts.only === 'nurture_build') store.nurture = undefined;

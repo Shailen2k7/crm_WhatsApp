@@ -24,6 +24,7 @@ interface Data {
   nurture: { day: string; built: number; sent: number; left: number; sample: { name: string; template: string; reason: string }[] } | null;
   coach: Coach | null; notesRead: number;
   usage: { calls: number; input: number; output: number; cached: number } | null;
+  costs: { today: { assistant: number; agents: number; oliver: number; total: number }; days: { day: string; total: number }[] } | null;
 }
 
 const AGENT_LABEL: Record<string, string> = { showup: 'No-show rescue', aftercall: 'After-call', nurture: 'Nurture', coach: 'Coach' };
@@ -90,7 +91,7 @@ export function AgentsSection({ onOpenChat }: { onOpenChat: (key: string) => voi
         {sw('agent_aftercall', 'After-call follow-up', `Held GTV calls of the last 30 days: Claude reads the call notes first (${num(d.notesRead)} read) — junk, not interested or another visa get nothing, promised callbacks become your to-dos. Then gf1 two days after the chat goes quiet, gf2 three days later, gf3 five days after that.`)}
       </SectionCard>
 
-      <SectionCard title="Oliver · revenue manager" hint="Reads every open lead every few hours (form answers, CV, LinkedIn, the chat, your comments, call notes, Riya's calls) and sorts them: A eligible with no call, B after the call and deciding, C good field but no CV, D missed their call. Each gets one step for the right teammate.">
+      <SectionCard title="Oliver · revenue manager" hint="Reads a lead only when something changed (they wrote, a team comment, a call, a new verdict) and saves what comes next, so quiet leads cost nothing (form answers, CV, LinkedIn, the chat, your comments, call notes, Riya's calls) and sorts them: A eligible with no call, B after the call and deciding, C good field but no CV, D missed their call. Each gets one step for the right teammate.">
         {sw('agent_oliver', 'Revenue manager acts', 'On: his due steps are carried out, 10am–7pm IST: James chases eligible people for a call, Oliver sends one fitting template (never one they had in 30 days), Riya calls no-CV leads in tech, research or arts to ask about their work and books only if they fit (needs Riya hand-overs on too). The usual checks run before every message. Off = trial mode: the Team page shows what he would do. Daily limit = his template sends.')}
       </SectionCard>
 
@@ -104,6 +105,7 @@ export function AgentsSection({ onOpenChat }: { onOpenChat: (key: string) => voi
       </SectionCard>
 
       <SectionCard title="Emily · nurture" hint="Eligible and highly eligible GTV leads who went quiet for 14+ days after their chases ended: one message every 14 days, at most 8, chosen by Claude for that person from the nurture templates they have never had, favouring the ones that get replies. She also wakes people up: quiet for 7 days (Cold, Not responding or Hot), a short personal line, cr1 if they ever talked to us, sl1 if not, even when they had every other message. Once a month each, up to 50 a day, one every 5 minutes. Replaces the old Hot & Spotlight nurture and Cold chase (keep those off).">
+        {sw('agent_offers', 'Offers', 'About 50 a day, one every 10 minutes: the £1,000 offer until 31 December (again where Meta refused it, Hot and Spotlight leads whose chases ended, Not responding), the 50-50 offer to every eligible Cold lead who never had an offer or a call, and the Australia 189/190 message to the people whose CV qualifies. One offer per person, never to clients.')}
         {sw('agent_nurture', 'Nurture', d.nurture ? `Today: ${num(d.nurture.built)} picked, ${num(d.nurture.sent)} sent, ${num(d.nurture.left)} to go.` : 'The day’s list is made from 10am when it is on.')}
         {d.nurture?.sample?.length ? (
           <div style={{ marginTop: 6, fontSize: 12, color: 'var(--ink-2)', lineHeight: 1.6 }}>
@@ -144,7 +146,7 @@ export function AgentsSection({ onOpenChat }: { onOpenChat: (key: string) => voi
         )}
       </SectionCard>
 
-      <SectionCard title="What the agents did" hint={d.usage ? `Today: ${num(d.usage.calls)} Claude calls · ${num(d.usage.input + d.usage.cached)} tokens read · ${num(d.usage.output)} written` : undefined}>
+      <SectionCard title="What the agents did" hint={d.costs ? `Claude today: $${d.costs.today.total.toFixed(2)} (Assistant $${d.costs.today.assistant.toFixed(2)} · Oliver $${d.costs.today.oliver.toFixed(2)} · other agents $${d.costs.today.agents.toFixed(2)})${d.costs.days.length ? ` · before: ${d.costs.days.map((x) => `${x.day.slice(8)}/${x.day.slice(5, 7)} $${x.total.toFixed(2)}`).join(', ')}` : ''}` : undefined}>
         {d.activity.length === 0 ? <div style={{ fontSize: 13, color: 'var(--muted)' }}>Nothing yet.</div> : (
           <div style={{ display: 'grid' }}>
             {d.activity.slice(0, 40).map((a, i) => (

@@ -6,8 +6,14 @@
 // carried out by lib/planner/act.ts (in the agents run) when his switch
 // (relay_automations agent_oliver) is on; when it is off he only shows them.
 // -----------------------------------------------------------------------------
-// Every 10 minutes it looks at the open leads whose situation changed (or that it
-// has not looked at for 3 days), builds a short factual picture of each one, and
+// Every 10 minutes it looks at the open leads whose situation CHANGED (Shailen, 23 Dec
+// 2026: "why are we reading the chats that are not even changed?"): they wrote, the team
+// wrote a comment, a call was booked, moved or held, Riya spoke to them, or their stage,
+// eligibility, CV or Australia check changed. Our own automatic messages do not count.
+// Every decision is saved together with what comes after it ("then"), so an unchanged
+// lead moves to its next step from memory, with no Claude call. A lead whose saved plan
+// is used up is read once more. Claude (Sonnet) is asked 9am–8pm IST and only while
+// there is money left for the day (lib/ai/cost.ts). For each lead it reads, it builds a short factual picture of each one, and
 // asks Claude for the single best next step: wait, a template, the quick
 // questions, an AI call, a reply, the team, nurture or stop. It SENDS NOTHING.
 // Its decisions are stored and shown on the Planner page next to what actually
@@ -19,7 +25,7 @@
 // =============================================================================
 import Anthropic from '@anthropic-ai/sdk';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { AI_MODEL } from '@/lib/ai/brain';
+import { addCost, spentToday, usd, DAILY_TARGET_USD, OLIVER_DAILY_USD, SAVER_MODEL, SAVER_QUICK } from '@/lib/ai/cost';
 import { PLANNER_PLAYBOOK } from './playbook';
 import { loadAgents } from '@/lib/agents/common';
 import { agentNote } from '@/lib/team/notes';
@@ -29,11 +35,17 @@ export const PLANNER_SETTINGS_KEY = 'planner';
 export const PLANNER_LOCK_KEY = 'planner_lock';
 const DAY = 86_400_000;
 const POOL_AGE_MS = 150 * DAY;
-/** An unchanged lead is looked at again after this long. */
-const STALE_MS = 3 * DAY;
-const PER_RUN = 32;
-/** Four leads per call: each answer is short, so a call takes ~5 s and fits a Netlify run with room to spare. */
-const BATCH = 4;
+/** A chat that is still going is read once, when it has been quiet for this long. */
+const SETTLE_MS = 60 * 60_000;
+/** A plan that is used up (last step done, nothing planned after it) is read once more after this. */
+const REST_MS = 7 * DAY;
+/** What reading one lead costs, with some room; decides how many still fit in today's money. */
+const LEAD_USD = 0.008;
+/** Saved follow-on steps started per run (no Claude call). */
+const PROMOTE_PER_RUN = 60;
+const PER_RUN = 24;
+/** Three leads per call: about 8 seconds, which fits a Netlify run. */
+const BATCH = 3;
 const THINK_TIMEOUT_MS = 14_000;
 const OPEN_STAGES = ['cold', 'not_responding', 'hot'];
 
@@ -52,8 +64,11 @@ export interface PlanDecision {
   group?: Group | ''; purpose?: 'book' | 'profile' | 'aus' | ''; todo?: string;
   /** The lead's Indian mobile, Australia tag and CV state when decided, so the team can act without re-reading. */
   indian?: boolean; australia?: boolean; cv?: boolean;
+  /** What to do next if nothing has changed by then: after a wait, or when the step got no answer. */
+  then?: ThenStep;
 }
-export interface PlannerRun { at: string; ms: number; pool: number; due: number; decided: number; errors: string[] }
+export interface ThenStep { action: PlanAction; template: string; purpose: 'book' | 'profile' | 'aus' | ''; inDays: number }
+export interface PlannerRun { at: string; ms: number; pool: number; due: number; decided: number; errors: string[]; /** Steps taken from saved plans, and why the reading paused. */ fromMemory?: number; note?: string }
 /**
  * HOW IT IS STORED (kept light on purpose — 1,800 full decisions in one row
  * was ~1 MB read and written every run and on every page refresh):
@@ -67,9 +82,13 @@ export interface PlannerRun { at: string; ms: number; pool: number; due: number;
 export interface PlannerStore {
   idx: Record<string, string>;
   runs: PlannerRun[];
-  usage?: { day: string; calls: number; input: number; output: number; cached: number };
+  usage?: { day: string; calls: number; input: number; output: number; cached: number; usd?: number };
+  /** Leads that changed but have not been read again yet: their old step is not carried out (act.ts). */
+  changed?: string[];
+  /** When Claude was last asked (the saved instructions stay cached for an hour). */
+  askedAt?: string;
 }
-export interface IdxEntry { leadId: string; hash: string; at: string; atMs: number; action: PlanAction; priority: 'high' | 'medium' | 'low'; inDays: number; ruled: boolean; group: string }
+export interface IdxEntry { leadId: string; hash: string; at: string; atMs: number; action: PlanAction; priority: 'high' | 'medium' | 'low'; inDays: number; ruled: boolean; group: string; /** Days until the saved next step, or null when there is none. */ thenDays: number | null }
 export const PLANNER_SUMMARY_KEY = 'planner_summary';
 export const planKey = (leadId: string) => `plan:${leadId}`;
 const PRI = { h: 'high', m: 'medium', l: 'low' } as const;
@@ -85,13 +104,13 @@ const ago = (iso: string | null | undefined, now: number) => {
 const short = (s: string | null | undefined, n: number) => (s || '').replace(/\s+/g, ' ').trim().slice(0, n);
 const hashOf = (text: string) => { let h = 5381; for (let i = 0; i < text.length; i++) h = ((h << 5) + h + text.charCodeAt(i)) | 0; return (h >>> 0).toString(36); };
 
-const packIdx = (hash: string, d: Pick<PlanDecision, 'at' | 'action' | 'priority' | 'inDays' | 'rulesCover' | 'group'>) =>
-  `${hash}|${Math.round(ms(d.at) / 60_000)}|${d.action}|${d.priority[0]}|${d.inDays}|${d.rulesCover && d.rulesCover !== 'none' ? 1 : 0}|${d.group || ''}`;
+const packIdx = (hash: string, d: Pick<PlanDecision, 'at' | 'action' | 'priority' | 'inDays' | 'rulesCover' | 'group' | 'then'>) =>
+  `${hash}|${Math.round(ms(d.at) / 60_000)}|${d.action}|${d.priority[0]}|${d.inDays}|${d.rulesCover && d.rulesCover !== 'none' ? 1 : 0}|${d.group || ''}${d.then ? `|${d.then.inDays}` : ''}`;
 export function readIdx(leadId: string, line: string): IdxEntry | null {
-  const [hash, min, action, p, days, ruled, group] = line.split('|');
+  const [hash, min, action, p, days, ruled, group, then] = line.split('|');
   if (!hash || !PLAN_ACTIONS.includes(action as PlanAction)) return null;
   const atMs = Number(min) * 60_000;
-  return { leadId, hash, at: new Date(atMs).toISOString(), atMs, action: action as PlanAction, priority: PRI[p as 'h' | 'm' | 'l'] || 'low', inDays: Number(days) || 0, ruled: ruled === '1', group: group || '' };
+  return { leadId, hash, at: new Date(atMs).toISOString(), atMs, action: action as PlanAction, priority: PRI[p as 'h' | 'm' | 'l'] || 'low', inDays: Number(days) || 0, ruled: ruled === '1', group: group || '', thenDays: then ? Number(then) || 0 : then === '0' ? 0 : null };
 }
 export const entriesOf = (store: PlannerStore): IdxEntry[] => Object.entries(store.idx).map(([id, line]) => readIdx(id, line)).filter(Boolean) as IdxEntry[];
 
@@ -100,11 +119,11 @@ export async function loadPlanner(admin: SupabaseClient, ws: string): Promise<Pl
   if (error) throw new Error(`planner: ${error.message}`);
   const raw = (data as { value: string } | null)?.value;
   if (!raw) return emptyStore();
-  try { const v = JSON.parse(raw) as Partial<PlannerStore>; return { ...emptyStore(), idx: v.idx || {}, runs: v.runs || [], usage: v.usage }; } catch { return emptyStore(); }
+  try { const v = JSON.parse(raw) as Partial<PlannerStore>; return { ...emptyStore(), idx: v.idx || {}, runs: v.runs || [], usage: v.usage, changed: v.changed || [], askedAt: v.askedAt }; } catch { return emptyStore(); }
 }
 async function savePlanner(admin: SupabaseClient, ws: string, s: PlannerStore): Promise<void> {
   const { error } = await admin.from('relay_settings').upsert(
-    { workspace_id: ws, key: PLANNER_SETTINGS_KEY, value: JSON.stringify({ idx: s.idx, runs: s.runs, usage: s.usage }), updated_at: new Date().toISOString() },
+    { workspace_id: ws, key: PLANNER_SETTINGS_KEY, value: JSON.stringify({ idx: s.idx, runs: s.runs, usage: s.usage, changed: s.changed, askedAt: s.askedAt }), updated_at: new Date().toISOString() },
     { onConflict: 'workspace_id,key' },
   );
   if (error) throw new Error(`planner save: ${error.message}`);
@@ -191,8 +210,13 @@ type Lead = {
 type Conv = { id: string; lead_id: string; phone_e164: string; last_inbound_at: string | null; last_message_at: string | null; last_direction: string | null; spotlight: boolean | null };
 type Msg = { conversation_id: string; direction: 'in' | 'out'; body: string | null; template_name: string | null; created_at: string; sent_by: string | null; media_type: string | null; template_values: { ai?: boolean } | null; status: string | null };
 
-/** What changed about a lead since the planner last looked: the lead, the chat, a comment, a call with Shailen or with Riya. */
-const signature = (l: Lead, c: Conv, touched = '') => [l.stage, l.eligibility, l.profile_received ? 1 : 0, c.last_message_at, l.updated_at, l.last_note_at, touched].join('|');
+/**
+ * The lead's situation, without anything we did ourselves: stage, verdict, CV, Australia check, star,
+ * the calls with Shailen and Riya's conversations. New-style hashes start with "~".
+ * What they wrote and what the team commented is compared by time (see "changedAt").
+ */
+const situation = (l: Lead, calls: string) => `~${hashOf([l.stage, l.eligibility, l.profile_received ? 1 : 0, l.cv_path ? 1 : 0, l.is_spotlight ? 1 : 0,
+  (l.tags || []).filter((t) => t.startsWith('aus')).sort().join(','), calls].join('|'))}`;
 /** Their profile was really seen: a CV, or a verdict from the CV or the team. */
 export const hasProfile = (l: { profile_received?: boolean | null; cv_path?: string | null; eligibility_source?: string | null }) =>
   !!l.profile_received || !!l.cv_path || ['ai', 'manual'].includes(l.eligibility_source || '');
@@ -224,10 +248,6 @@ export async function runPlanner(opts: { admin: SupabaseClient; now?: number; de
   const ws = (wsRow as { id: string } | null)?.id;
   if (!ws) return { ...run, skipped: 'no workspace' };
   const store = await loadPlanner(admin, ws);
-  // The team lead's priorities: the Coach's (Arthur's) latest report tells the Planner (Oliver) what matters now.
-  const coach = (await loadAgents(admin, ws).catch(() => null))?.coach.slice(-1)[0];
-  const priorities = coach?.focus?.length ? `\nThe team lead's priorities (from the Coach's report of ${coach.day}), to weigh when you choose and rank steps:\n${coach.focus.map((f) => `- ${f}`).join('\n')}` : '';
-
   // 1. The pool: open leads from the last five months, and their newest chat.
   const leads: Lead[] = [];
   for (let from = 0; from < 10_000; from += 1000) {
@@ -246,17 +266,36 @@ export async function runPlanner(opts: { admin: SupabaseClient; now?: number; de
   const pool = leads.filter((l) => convByLead.has(l.id));
   run.pool = pool.length;
 
-  // A call with Shailen or with Riya that changed in the last 3 days counts as a change to the lead.
-  const recent = new Date(now - 3 * DAY).toISOString();
-  const [mtRecent, callRecent] = await Promise.all([
-    admin.from('meetings').select('lead_id, updated_at').eq('workspace_id', ws).gte('updated_at', recent).not('lead_id', 'is', null).limit(3000),
-    admin.from('ai_calls').select('lead_id, updated_at').eq('workspace_id', ws).gte('updated_at', recent).not('lead_id', 'is', null).limit(3000),
+  // Every call with Shailen and every conversation with Riya, as one short line per lead; and the team's own comments.
+  type Row = { id: string; lead_id: string; at: string; text: string };
+  const pages = async (read: (from: number) => PromiseLike<{ data: unknown; error: { message: string } | null }>): Promise<Record<string, string | null>[]> => {
+    const out: Record<string, string | null>[] = [];
+    for (let from = 0; from < 20_000; from += 1000) {
+      const { data, error } = await read(from);
+      if (error) throw new Error(error.message);
+      const rows = (data || []) as Record<string, string | null>[];
+      out.push(...rows);
+      if (rows.length < 1000) break;
+    }
+    return out;
+  };
+  const [mtAll, callAll, noteAll, handAll, agents] = await Promise.all([
+    pages((from) => admin.from('meetings').select('id, lead_id, status, starts_at, notes, updated_at').eq('workspace_id', ws).not('lead_id', 'is', null).order('id').range(from, from + 999)),
+    pages((from) => admin.from('ai_calls').select('id, lead_id, outcome, updated_at').eq('workspace_id', ws).eq('status', 'ended').eq('is_test', false).not('lead_id', 'is', null).order('id').range(from, from + 999)),
+    pages((from) => admin.from('notes').select('id, lead_id, created_at').not('author_id', 'is', null).gte('created_at', new Date(now - 30 * DAY).toISOString()).order('id').range(from, from + 999)),
+    // Messages the team typed themselves (not templates, not the Assistant's): someone is working on this chat.
+    pages((from) => admin.from('relay_messages').select('id, conversation_id, created_at').eq('direction', 'out').eq('is_internal', false).not('sent_by', 'is', null)
+      .is('template_name', null).is('template_values->>ai', null).gte('created_at', new Date(now - 4 * DAY).toISOString()).order('id').range(from, from + 999)),
+    loadAgents(admin, ws).catch(() => null),
   ]);
-  const touched = new Map<string, string>();
-  for (const r of [...(mtRecent.data || []), ...(callRecent.data || [])] as { lead_id: string; updated_at: string }[]) {
-    if ((touched.get(r.lead_id) || '') < r.updated_at) touched.set(r.lead_id, r.updated_at);
-  }
-  const sig = (l: Lead) => hashOf(signature(l, convByLead.get(l.id)!, touched.get(l.id)));
+  const callRows = new Map<string, Row[]>();
+  for (const r of mtAll) { const k = r.lead_id!; if (!callRows.has(k)) callRows.set(k, []); callRows.get(k)!.push({ id: r.id!, lead_id: k, at: r.updated_at || '', text: `${r.id}:${r.status}:${r.starts_at}:${hashOf(r.notes || '')}` }); }
+  for (const r of callAll) { const k = r.lead_id!; if (!callRows.has(k)) callRows.set(k, []); callRows.get(k)!.push({ id: r.id!, lead_id: k, at: r.updated_at || '', text: `${r.id}:${r.outcome}` }); }
+  const lastNote = new Map<string, number>();
+  for (const r of noteAll) lastNote.set(r.lead_id!, Math.max(lastNote.get(r.lead_id!) || 0, ms(r.created_at)));
+  const byHand = new Map<string, number>();
+  for (const r of handAll) byHand.set(r.conversation_id!, Math.max(byHand.get(r.conversation_id!) || 0, ms(r.created_at)));
+  const sig = (l: Lead) => situation(l, (callRows.get(l.id) || []).map((r) => r.text).sort().join(','));
 
   // Leads that left the pool (won, junk, retired…) drop off the page.
   const inPool = new Set(pool.map((l) => l.id));
@@ -264,20 +303,92 @@ export async function runPlanner(opts: { admin: SupabaseClient; now?: number; de
   for (const id of gone) delete store.idx[id];
   for (let i = 0; i < gone.length; i += 100) await admin.from('relay_settings').delete().eq('workspace_id', ws).in('key', gone.slice(i, i + 100).map(planKey));
   const fresh = new Map<string, PlanDecision>();
+  const fromMemory = new Map<string, PlanDecision>();
 
-  // 2. Who needs a fresh look: changed since last time, never looked at, or stale.
-  // Changed ones first; among them a fresh team comment, then hot, highly eligible, eligible.
-  const rank = (l: Lead) => (ms(l.last_note_at) > now - DAY ? -1 : l.stage === 'hot' ? 0 : l.eligibility === 'highly_eligible' ? 1 : l.eligibility === 'eligible' ? 2 : 3);
-  const due = pool.filter((l) => {
-    const st = store.idx[l.id] ? readIdx(l.id, store.idx[l.id]) : null;
-    return !st || st.hash !== sig(l) || now - st.atMs > STALE_MS;
-  }).sort((a, b) => {
-    const ca = store.idx[a.id] ? 0 : 1; const cb = store.idx[b.id] ? 0 : 1;     // changed ones before never-seen ones
-    return ca - cb || rank(a) - rank(b) || ms(convByLead.get(b.id)!.last_message_at) - ms(convByLead.get(a.id)!.last_message_at);
-  });
+  // 2. Who needs a fresh look. Nobody whose situation is the same.
+  type Why = 'changed' | 'new' | 'used up';
+  const why = new Map<string, Why>();
+  const changed: string[] = [];
+  const promote: IdxEntry[] = [];
+  const doneAt = (e: IdxEntry): number | null => {
+    if (agents?.oliver?.done?.[e.leadId] !== e.at) return null;
+    return ms(agents.oliver.when?.[e.leadId]) || e.atMs + e.inDays * DAY;
+  };
+  for (const l of pool) {
+    const c = convByLead.get(l.id)!;
+    const wrote = Math.max(ms(c.last_inbound_at), byHand.get(c.id) || 0);
+    const settled = now - Math.max(wrote, ms(l.created_at)) >= SETTLE_MS;
+    const e = store.idx[l.id] ? readIdx(l.id, store.idx[l.id]) : null;
+    if (!e) { if (settled) why.set(l.id, 'new'); continue; }
+    const seen = e.atMs - 60_000;
+    // Lines written before 24 Dec 2026 hold an old-style mark: compared by time only, then given the new one.
+    const old = !e.hash.startsWith('~');
+    const moved = old ? (callRows.get(l.id) || []).some((r) => ms(r.at) > seen) : e.hash !== sig(l);
+    if (wrote > seen || (lastNote.get(l.id) || 0) > seen || moved) {
+      changed.push(l.id);
+      if (settled) why.set(l.id, 'changed');
+      continue;
+    }
+    if (old) { store.idx[l.id] = [sig(l), ...store.idx[l.id].split('|').slice(1)].join('|'); }
+    // Unchanged: the saved plan carries on by itself.
+    const dueAt = e.atMs + e.inDays * DAY;
+    if (e.action === 'stop' || e.action === 'nurture') continue;                    // Emily has a list of her own
+    if (e.action === 'wait') {
+      if (now < dueAt) continue;
+      if (e.thenDays !== null) promote.push(e); else why.set(l.id, 'used up');
+      continue;
+    }
+    if (e.action === 'team' || e.action === 'reply_now') { if (now - dueAt >= REST_MS) why.set(l.id, 'used up'); continue; }
+    const acted = doneAt(e);
+    if (acted === null) continue;                                                   // still waiting for its turn
+    if (e.thenDays !== null) { if (now - acted >= Math.max(1, e.thenDays) * DAY) promote.push(e); }
+    else if (now - acted >= REST_MS) why.set(l.id, 'used up');
+  }
+  store.changed = changed;
+
+  // 2a. Saved next steps whose time has come: from memory, no Claude call.
+  run.fromMemory = 0;
+  if (promote.length) {
+    const part = promote.sort((a, b) => a.atMs - b.atMs).slice(0, PROMOTE_PER_RUN);
+    const full = await loadDecisions(admin, ws, part.map((e) => e.leadId));
+    const next: PlanDecision[] = [];
+    for (const e of part) {
+      const d = full.get(e.leadId);
+      if (!d?.then || Math.round(ms(d.at) / 60_000) !== Math.round(e.atMs / 60_000)) { why.set(e.leadId, 'used up'); continue; }
+      const { then, ...rest } = d;
+      next.push({ ...rest, action: then.action, template: then.template, purpose: then.purpose, inDays: 0, at: run.at, rulesCover: 'none', todo: '',
+        reason: short(`${d.action === 'wait' ? 'The wait is over' : 'No answer to the last step'}, nothing new: his saved next step. ${d.reason}`, 240) });
+    }
+    if (next.length) {
+      const { error } = await admin.from('relay_settings').upsert(
+        next.map((d) => ({ workspace_id: ws, key: planKey(d.leadId), value: JSON.stringify(d), updated_at: run.at })), { onConflict: 'workspace_id,key' });
+      if (error) run.errors.push(`saved steps: ${error.message}`);
+      else for (const d of next) { fresh.set(d.leadId, d); store.idx[d.leadId] = packIdx(store.idx[d.leadId].split('|')[0], d); run.fromMemory += 1; }
+    }
+  }
+
+  // 2b. Who Claude reads now: what changed first, then new leads, then used-up plans; within each a fresh
+  // team comment, then hot, highly eligible, eligible. Only as many as today's money allows.
+  const kind: Record<Why, number> = { changed: 0, new: 1, 'used up': 2 };
+  const rank = (l: Lead) => ((lastNote.get(l.id) || 0) > now - DAY ? -1 : l.stage === 'hot' ? 0 : l.eligibility === 'highly_eligible' ? 1 : l.eligibility === 'eligible' ? 2 : 3);
+  const due = pool.filter((l) => why.has(l.id)).sort((a, b) => kind[why.get(a.id)!] - kind[why.get(b.id)!] || rank(a) - rank(b)
+    || ms(convByLead.get(b.id)!.last_message_at) - ms(convByLead.get(a.id)!.last_message_at));
   run.due = due.length;
-  const picks = due.slice(0, PER_RUN);
+  const hour = Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: 'numeric', hour12: false }).format(new Date(now))) % 24;
+  let room = 0;
+  if (hour < 9 || hour >= 20) run.note = 'Oliver reads between 9am and 8pm IST';
+  else {
+    const spent = await spentToday(admin, ws, now);
+    const left = Math.min(OLIVER_DAILY_USD - spent.oliver, DAILY_TARGET_USD - spent.total);
+    room = Math.max(0, Math.floor(left / LEAD_USD));
+    if (due.length && !room) run.note = `today's Claude budget is used ($${spent.total.toFixed(2)}); the rest tomorrow`;
+  }
+  const picks = due.slice(0, Math.min(PER_RUN, room));
   if (!picks.length) { run.ms = Date.now() - started; store.runs = [...store.runs, run].slice(-50); await savePlanner(admin, ws, store); await saveSummary(admin, ws, store, now, fresh); return run; }
+
+  // The team lead's priorities: the Coach's (Arthur's) latest report tells the Planner (Oliver) what matters now.
+  const coach = agents?.coach.slice(-1)[0];
+  const priorities = coach?.focus?.length ? `\nThe team lead's priorities (from the Coach's report of ${coach.day}), to weigh when you choose and rank steps:\n${coach.focus.map((f) => `- ${f}`).join('\n')}` : '';
 
   // 3. The facts for each pick: everything the team knows.
   const pickConvs = picks.map((l) => convByLead.get(l.id)!);
@@ -363,25 +474,28 @@ export async function runPlanner(opts: { admin: SupabaseClient; now?: number; de
   if (store.usage?.day !== today) store.usage = { day: today, calls: 0, input: 0, output: 0, cached: 0 };
   const nowText = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', weekday: 'long', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(now));
 
-  await Promise.all(batches.map(async (batch) => {
+  let cost = 0;
+  const read = async (batch: Lead[]) => {
     const offset = picks.indexOf(batch[0]);
     const text = [`Now: ${nowText} IST. Decide the next step for each of these ${batch.length} leads.${priorities}`, ...batch.map((l, j) => describe(l, offset + j))].join('\n\n');
     try {
       const res = await client.beta.messages.create({
-        model: AI_MODEL,
+        model: SAVER_MODEL,
         max_tokens: 5000,
         betas: ['server-side-fallback-2026-07-01'],
         fallbacks: 'default',
         output_config: { effort: 'low', format: { type: 'json_schema', schema: PLAN_SCHEMA as unknown as Record<string, unknown> } },
         system: [
           { type: 'text', text: PLANNER_PLAYBOOK },
-          { type: 'text', text: `# The template catalogue (approved WhatsApp templates)\n${catalogue}`, cache_control: { type: 'ephemeral', ttl: '1h' } },
+          { type: 'text', text: `# The template catalogue (approved WhatsApp templates)\n${catalogue}\n\n${SAVER_QUICK}`, cache_control: { type: 'ephemeral', ttl: '1h' } },
         ],
         messages: [{ role: 'user', content: text }],
-      });
+      }, { timeout: Math.min(THINK_TIMEOUT_MS, Math.max(5_000, opts.deadlineMs - (Date.now() - started) - 1_500)) });
       store.usage!.calls += 1;
       store.usage!.input += res.usage.input_tokens; store.usage!.output += res.usage.output_tokens;
       store.usage!.cached += res.usage.cache_read_input_tokens ?? 0;
+      cost += usd(res.model, { input: res.usage.input_tokens, output: res.usage.output_tokens, cached: res.usage.cache_read_input_tokens, written: res.usage.cache_creation_input_tokens });
+      store.askedAt = new Date(now).toISOString();
       if (res.stop_reason !== 'end_turn') { run.errors.push(`batch stopped: ${res.stop_reason}`); return; }
       const parsed = JSON.parse(res.content.map((b) => (b.type === 'text' ? b.text : '')).join('')) as { decisions: RawDecision[] };
       const templates = new Set(tplRows.map((t) => t.name).concat(((tpls.data || []) as { name: string }[]).some((t) => t.name === 'qq1') ? ['qq1'] : []));
@@ -405,6 +519,8 @@ export async function runPlanner(opts: { admin: SupabaseClient; now?: number; de
           todo: short(d.todo, 140),
           indian: f?.indian, australia: f?.australia, cv: f?.cv,
         };
+        const then = thenOf(d, templates, f);
+        if (then) decision.then = then;
         fresh.set(l.id, decision);
         store.idx[l.id] = packIdx(sig(l), decision);
         run.decided += 1;
@@ -412,9 +528,18 @@ export async function runPlanner(opts: { admin: SupabaseClient; now?: number; de
     } catch (e) {
       run.errors.push(e instanceof Error ? e.message.slice(0, 160) : 'batch failed');
     }
-  }));
+  };
+  // The instructions are cached for an hour. After a longer gap the first call writes the cache and the
+  // others wait for it, instead of all of them paying for it.
+  const cold = now - ms(store.askedAt) > 50 * 60_000;
+  if (cold) await read(batches[0]);
+  const rest = cold ? batches.slice(1) : batches;
+  if (Date.now() - started < opts.deadlineMs - THINK_TIMEOUT_MS || !cold) await Promise.all(rest.map(read));
+  await addCost(admin, ws, 'oliver', cost, now);
+  store.usage!.usd = (store.usage!.usd || 0) + cost;
 
   // One small row per decided lead, then the index, then the summary the team reads.
+  for (const [id, d] of fresh) if (!picks.some((l) => l.id === id)) { fromMemory.set(id, d); fresh.delete(id); }   // saved already in step 2a
   if (fresh.size) {
     const at = new Date().toISOString();
     // What Oliver thought before, so the CRM only gets a note when his view changes.
@@ -424,14 +549,33 @@ export async function runPlanner(opts: { admin: SupabaseClient; now?: number; de
     if (error) { run.errors.push(`saving decisions: ${error.message}`); for (const id of fresh.keys()) delete store.idx[id]; fresh.clear(); run.decided = 0; }
     else await noteChanges(admin, ws, fresh, before, now);
   }
+  store.changed = changed.filter((id) => !fresh.has(id));
   run.ms = Date.now() - started;
   store.runs = [...store.runs, run].slice(-50);
   await savePlanner(admin, ws, store);
+  for (const [id, d] of fromMemory) if (!fresh.has(id)) fresh.set(id, d);
   await saveSummary(admin, ws, store, now, fresh).catch((e) => { console.error('[planner] summary', e); });
   return run;
 }
 
-type RawDecision = { lead: string; group: string; action: PlanAction; purpose: string; template: string; in_days: number; priority: string; stage: string; todo: string; reason: string; rules_cover: string };
+type RawDecision = { lead: string; group: string; action: PlanAction; purpose: string; template: string; in_days: number; priority: string; stage: string; todo: string; reason: string; rules_cover: string; then_action: string; then_template: string; then_purpose: string; then_in_days: number };
+
+const THEN_ACTIONS = ['none', 'send_template', 'qualify', 'ai_call', 'chase', 'nurture', 'stop'] as const;
+/** The saved follow-on step, when Oliver gave a usable one. */
+function thenOf(d: RawDecision, templates: Set<string>, f: { indian: boolean; australia: boolean; cv: boolean } | undefined): ThenStep | null {
+  if (!THEN_ACTIONS.includes(d.then_action as (typeof THEN_ACTIONS)[number]) || d.then_action === 'none' || ['stop', 'nurture', 'team', 'reply_now'].includes(d.action)) return null;
+  const action = d.then_action as PlanAction;
+  if (action === 'send_template' && !templates.has(d.then_template)) return null;
+  if (action === 'send_template' && d.action === 'send_template' && d.then_template === d.template) return null;
+  if (action === 'ai_call' && (!f?.indian || d.action === 'ai_call')) return null;
+  if (action === 'chase' && (f?.australia || d.action === 'chase')) return null;
+  if (f?.australia && ['send_template', 'qualify', 'nurture'].includes(action)) return null;
+  return {
+    action, template: action === 'send_template' ? d.then_template : '',
+    purpose: action !== 'ai_call' ? '' : f?.australia ? 'aus' : d.then_purpose === 'profile' || d.then_purpose === 'book' ? d.then_purpose : f?.cv ? 'book' : 'profile',
+    inDays: d.action === 'wait' ? 0 : Math.max(1, Math.min(60, Math.round(Number(d.then_in_days) || 0) || 3)),
+  };
+}
 
 const PLAN_SCHEMA = {
   type: 'object',
@@ -443,7 +587,7 @@ const PLAN_SCHEMA = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['lead', 'group', 'action', 'purpose', 'template', 'in_days', 'priority', 'stage', 'todo', 'reason', 'rules_cover'],
+        required: ['lead', 'group', 'action', 'purpose', 'template', 'in_days', 'priority', 'stage', 'todo', 'reason', 'rules_cover', 'then_action', 'then_template', 'then_purpose', 'then_in_days'],
         properties: {
           lead: { type: 'string' },
           group: { type: 'string', enum: [...GROUPS] },
@@ -456,6 +600,10 @@ const PLAN_SCHEMA = {
           stage: { type: 'string', enum: [...STAGES] },
           reason: { type: 'string' },
           rules_cover: { type: 'string' },
+          then_action: { type: 'string', enum: [...THEN_ACTIONS] },
+          then_template: { type: 'string' },
+          then_purpose: { type: 'string', enum: ['book', 'profile', 'aus', ''] },
+          then_in_days: { type: 'integer' },
         },
       },
     },

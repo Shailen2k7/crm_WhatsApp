@@ -10,6 +10,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { AI_MODEL } from '@/lib/ai/brain';
 import { NO_CHASE_RE } from '@/lib/ai/engine';
+import { addCost, usd } from '@/lib/ai/cost';
 import { loadState } from '@/lib/ai/store';
 import { agentNote } from '@/lib/team/notes';
 import { ecosystemStatesByConv, heldByEcosystem } from '@/lib/automation/ecosystem';
@@ -25,9 +26,9 @@ export const AGENTS_LOCK_KEY = 'agents_lock';
 export const CROSS_ENGINE_GAP_MS = 20 * HOUR;
 export const CLOSED_STAGES = new Set(['won', 'invoice_sent', 'junk', 'lost']);
 
-export const RULE = { noShow: 'agent_noshow', afterCall: 'agent_aftercall', nurture: 'agent_nurture', screener: 'agent_screener', oliver: 'agent_oliver', australia: 'agent_australia', ausEmail: 'aus_email', metaEmail: 'meta_block_email' } as const;
+export const RULE = { noShow: 'agent_noshow', afterCall: 'agent_aftercall', nurture: 'agent_nurture', screener: 'agent_screener', oliver: 'agent_oliver', australia: 'agent_australia', ausEmail: 'aus_email', metaEmail: 'meta_block_email', offers: 'agent_offers' } as const;
 export type AgentRuleKey = (typeof RULE)[keyof typeof RULE];
-export const AGENT_RULE_KEYS: AgentRuleKey[] = [RULE.noShow, RULE.afterCall, RULE.nurture, RULE.screener, RULE.oliver, RULE.australia, RULE.ausEmail, RULE.metaEmail];
+export const AGENT_RULE_KEYS: AgentRuleKey[] = [RULE.noShow, RULE.afterCall, RULE.nurture, RULE.screener, RULE.oliver, RULE.australia, RULE.ausEmail, RULE.metaEmail, RULE.offers];
 
 export const ms = (iso: string | null | undefined) => (iso ? new Date(iso).getTime() : 0);
 export const istDay = (now: number) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(now));
@@ -59,6 +60,8 @@ export interface AgentsStore {
   nurture?: { day: string; queue: NurtureItem[]; sent: number; built: number; picked: NurtureItem[] };
   /** Emily's wake-up messages for today (lib/agents/wakeup.ts). */
   wake?: { day: string; queue: NurtureItem[]; sent: number };
+  /** Emily's offers for today: £1,000, 50-50 and Australia 189/190 (lib/agents/offers.ts). */
+  offers?: import('./offers').OfferStore;
   coach: CoachReport[];
   /** The Coach's gathered brief, waiting for the next run to be written up (see coach.ts). */
   coachPrep?: { at: string; user: string; numbers: Record<string, number | string> };
@@ -103,6 +106,8 @@ export async function saveAgents(admin: Admin, ws: string, s: AgentsStore): Prom
     { onConflict: 'workspace_id,key' },
   );
   if (error) throw new Error(`agents save: ${error.message}`);
+  const spend = pendingSpend.get(s);
+  if (spend) { pendingSpend.delete(s); await addCost(admin, ws, 'agents', spend, Date.now()); }
   const q = pendingNotes.get(s);
   if (q?.length) { pendingNotes.delete(s); for (const n of q) await agentNote(admin, ws, n.leadId, n.agent, n.text, n.at); }
 }
@@ -131,7 +136,7 @@ export interface Person { leadId: string; conv: string; phone: string; name: str
  * Returns why this person must NOT get an automated message now, or null when
  * it is safe. Every agent asks this immediately before it claims and sends.
  */
-export async function blockedReason(admin: Admin, ws: string, p: Person, now: number, opts: { followUps: Record<string, unknown>; auto?: 'ignoreInvite' | 'ignore' }): Promise<string | null> {
+export async function blockedReason(admin: Admin, ws: string, p: Person, now: number, opts: { followUps: Record<string, unknown>; auto?: 'ignoreInvite' | 'ignore'; /** Only for the people Shailen chose for the Australia message: their lead sits in Junk. */ allowJunk?: boolean }): Promise<string | null> {
   const [leadRes, suppRes, stateRow, autoRes, saidRes, eco] = await Promise.all([
     admin.from('leads').select('stage, retired_at').eq('id', p.leadId).maybeSingle(),
     admin.from('relay_suppressions').select('id').eq('workspace_id', ws).eq('phone_e164', p.phone).limit(1),
@@ -144,7 +149,7 @@ export async function blockedReason(admin: Admin, ws: string, p: Person, now: nu
   ]);
   const lead = leadRes.data as { stage: string | null; retired_at: string | null } | null;
   if (!lead || lead.retired_at) return 'lead not in the CRM';
-  if (lead.stage && CLOSED_STAGES.has(lead.stage)) return `stage ${lead.stage}`;
+  if (lead.stage && CLOSED_STAGES.has(lead.stage) && !(opts.allowJunk && lead.stage === 'junk')) return `stage ${lead.stage}`;
   if ((suppRes.data || []).length) return 'said STOP';
   if (stateRow.noChase) return 'said no / not now';
   if (stateRow.status !== 'active') return 'the Assistant handed this chat to the team';
@@ -206,6 +211,7 @@ export async function askClaude<T>(store: AgentsStore, now: number, opts: {
   store.usage.input += res.usage.input_tokens;
   store.usage.output += res.usage.output_tokens;
   store.usage.cached += res.usage.cache_read_input_tokens ?? 0;
+  pendingSpend.set(store, (pendingSpend.get(store) || 0) + usd(res.model, { input: res.usage.input_tokens, output: res.usage.output_tokens, cached: res.usage.cache_read_input_tokens, written: res.usage.cache_creation_input_tokens }));
   if (res.stop_reason !== 'end_turn') throw new Error(`Claude stopped: ${res.stop_reason}`);
   return JSON.parse(res.content.map((b) => (b.type === 'text' ? b.text : '')).join('')) as T;
 }
@@ -218,5 +224,7 @@ export function log(store: AgentsStore, a: Omit<AgentActivity, 'at'>, now: numbe
 }
 /** Which teammate signs the CRM note for each kind of activity (the coach writes none). */
 const NOTE_AGENT: Partial<Record<AgentActivity['agent'], string>> = { showup: 'George', aftercall: 'George', nurture: 'Emily', screener: 'Charlotte' };
+/** Dollars spent on Claude in this run, booked when the store is saved. */
+const pendingSpend = new WeakMap<AgentsStore, number>();
 /** Notes waiting for saveAgents; kept off the stored JSON on purpose. */
 const pendingNotes = new WeakMap<AgentsStore, { leadId: string; agent: string; text: string; at: number }[]>();

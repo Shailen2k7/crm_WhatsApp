@@ -6,6 +6,7 @@
 // happen: anything outside the rules becomes "hand to a human" instead of a
 // message. The engine only ever acts on a checked decision.
 // =============================================================================
+import { SAVER_MODEL, SAVER_QUICK } from './cost';
 import { isManualLead } from '@/lib/manual-leads';
 import Anthropic from '@anthropic-ai/sdk';
 import { ALLOWED_LINK_HOSTS, PLAYBOOK } from './playbook';
@@ -73,8 +74,12 @@ export const TIME_HINT_RE = new RegExp(`${CLOCK_RE.source}|\\b(today|tomorrow|tm
 const AUSTRALIA_FORM_RE = /australian\s+pr\b/i;
 
 /** An Australia lead: tagged by the CRM, or their ad-form message is the Australian PR form. */
-export function isAustraliaChat(lead: Pick<LeadFacts, 'tags'> | null, messages: Pick<ChatMessage, 'direction' | 'body' | 'template_values'>[]): boolean {
+/** They got our Australia 189/190 message (lib/agents/offers.ts): what they answer is about Australia. */
+export const gotAusOpen = (messages: Partial<Pick<ChatMessage, 'direction' | 'template_name' | 'status'>>[]): boolean =>
+  messages.some((m) => m.direction === 'out' && m.template_name === 'aus_open1' && m.status !== 'failed');
+export function isAustraliaChat(lead: Pick<LeadFacts, 'tags'> | null, messages: (Pick<ChatMessage, 'direction' | 'body' | 'template_values'> & Partial<Pick<ChatMessage, 'template_name' | 'status'>>)[]): boolean {
   if ((lead?.tags || []).includes('australia')) return true;
+  if (gotAusOpen(messages)) return true;
   return messages.some((m) => m.direction === 'in' && AUSTRALIA_FORM_RE.test(m.body || ''));
 }
 
@@ -281,12 +286,33 @@ export type ThinkResult =
   | { ok: true; decision: Decision; usage: { input: number; output: number; cached: number; written?: number } }
   | { ok: false; error: string; retryable: boolean };
 
-export type Thinker = (ctx: ChatContext, opts: { signal?: AbortSignal; timeoutMs: number }) => Promise<ThinkResult>;
+export type Thinker = (ctx: ChatContext, opts: { signal?: AbortSignal; timeoutMs: number; model?: string; onUsage?: (u: { model: string; input: number; output: number; cached: number; written: number }) => void }) => Promise<ThinkResult>;
 
 /** Hindi in either script. The chat is in English only (Shailen, 22 Dec 2026). */
 const HINDI_WORDS = /\b(aap|aapka|aapki|aapke|aapko|hai|hain|kya|kaise|kaisa|nahi|nahin|kijiye|kariye|dijiye|bata|batao|bataiye|karte|karna|raha|rahe|rahi|mujhe|humein|hum|aur|ji|theek|accha|abhi|kaam|baat|koi|bhi|liye|mein|thoda|padhai|sakte|chahiye|dhanyavaad|shukriya|namaste)\b/gi;
 export const isHindi = (text: string): boolean =>
   /[\u0900-\u0DFF]/.test(text) || new Set((text.match(HINDI_WORDS) || []).map((w) => w.toLowerCase())).size >= 2;
+
+const systemBlocks = (learned?: string) => [
+  { type: 'text' as const, text: PLAYBOOK, cache_control: { type: 'ephemeral' as const, ttl: '1h' as const } },
+  ...(learned ? [{ type: 'text' as const, text: learned, cache_control: { type: 'ephemeral' as const, ttl: '1h' as const } }] : []),
+];
+
+/**
+ * Keeps the instructions in Claude's memory for another hour (Shailen, 23 Dec 2026: lower the cost).
+ * Loading them again after an hour without chats costs about 19 cents; this costs half a cent and
+ * answers nobody. The request must match "think" exactly (model, schema, system) to reach the same memory.
+ */
+export async function keepWarm(learned: string | undefined, australia: boolean, timeoutMs: number): Promise<{ model: string; input: number; output: number; cached: number; written: number }> {
+  const client = new Anthropic({ maxRetries: 0, timeout: timeoutMs });
+  const res = await client.beta.messages.create({
+    model: AI_MODEL, max_tokens: 1, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default',
+    output_config: { effort: 'low', format: { type: 'json_schema', schema: (australia ? AUS_DECISION_SCHEMA : DECISION_SCHEMA) as unknown as Record<string, unknown> } },
+    system: systemBlocks(learned),
+    messages: [{ role: 'user', content: 'Nothing to do.' }],
+  });
+  return { model: res.model, input: res.usage.input_tokens, output: res.usage.output_tokens, cached: res.usage.cache_read_input_tokens ?? 0, written: res.usage.cache_creation_input_tokens ?? 0 };
+}
 
 /** Asks Claude what to do next. Never throws. */
 export const think: Thinker = async (ctx, opts) => {
@@ -294,7 +320,7 @@ export const think: Thinker = async (ctx, opts) => {
   const client = new Anthropic({ maxRetries: 0, timeout: opts.timeoutMs });
   try {
     const res = await client.beta.messages.create({
-      model: AI_MODEL,
+      model: opts.model || AI_MODEL,
       max_tokens: 6000,
       // If a safety filter declines the request, the API re-runs it on its fallback model in the same call.
       betas: ['server-side-fallback-2026-07-01'],
@@ -304,12 +330,14 @@ export const think: Thinker = async (ctx, opts) => {
       // chats come in with gaps longer than the default five minutes.
       // Shailen's taught answers follow it, cached as well (they change only when he teaches something).
       system: [
-        { type: 'text', text: PLAYBOOK, cache_control: { type: 'ephemeral', ttl: '1h' } },
-        ...(ctx.learned ? [{ type: 'text' as const, text: ctx.learned, cache_control: { type: 'ephemeral' as const, ttl: '1h' as const } }] : []),
+        ...systemBlocks(ctx.learned),
+        ...(opts.model === SAVER_MODEL ? [{ type: 'text' as const, text: SAVER_QUICK }] : []),
       ],
       messages: [{ role: 'user', content: buildPrompt(ctx) }],
     }, { signal: opts.signal });
 
+    // Paid for whether or not the answer is usable.
+    opts.onUsage?.({ model: res.model, input: res.usage.input_tokens, output: res.usage.output_tokens, cached: res.usage.cache_read_input_tokens ?? 0, written: res.usage.cache_creation_input_tokens ?? 0 });
     if (res.stop_reason === 'refusal') return { ok: false, error: 'The model declined to answer this chat.', retryable: false };
     if (res.stop_reason === 'max_tokens') return { ok: false, error: 'The answer was cut off.', retryable: true };
     const text = res.content.map((b) => (b.type === 'text' ? b.text : '')).join('').trim();

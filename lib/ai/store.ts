@@ -107,6 +107,8 @@ export interface AiIndex {
   aiCallsDone?: Record<string, string>;
   /** Oliver's chase requests already taken (lib/planner/act.ts → "oliver_chase"): chat id → request time. */
   oliverTaken?: Record<string, string>;
+  /** When Claude last had the Assistant's instructions in memory: `used` by a chat, `touched` also by a keep-warm (lib/ai/brain.ts). */
+  warm?: Partial<Record<'gtv' | 'aus', { used: string; touched: string }>>;
   /** When not-eligible leads still in Cold / Not responding were last moved to Junk. */
   junkSweptAt?: string;
 }

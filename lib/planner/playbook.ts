@@ -72,4 +72,8 @@ H. "H_closed" — said STOP, wrong number, junk, signed client, or a teammate cl
 - stage: "new", "needs_profile", "eligible_not_booked", "call_booked", "after_call", "not_now", "not_eligible", "client" or "dead".
 - todo: for "team", the to-do for Shailen in under 15 words ("Call Preeti about her decision; she said 10 days"); otherwise "".
 - reason: one sentence, at most 30 words, for Shailen, naming the fact that decided it.
-- rules_cover: the current automatic rule that already takes this same step (t1, t2, t3, t4, cbr, assistant, pc1, pc2, noshow, aftercall, qualifier, aicall, lucy, nurture) or "none".`;
+- rules_cover: the current automatic rule that already takes this same step (t1, t2, t3, t4, cbr, assistant, pc1, pc2, noshow, aftercall, qualifier, aicall, lucy, nurture) or "none".
+- then_action, then_template, then_purpose, then_in_days: the NEXT step, taken from your saved plan without asking you again, if nothing at all changes (they stay silent, no comment, no call). You are asked again the moment they write, the team comments or a call happens, so plan only for silence.
+  - After "wait": what to do when the wait is over (then_in_days 0). Always give one, unless a rule or agent already covers the step after the wait.
+  - After "send_template", "qualify", "ai_call" or "chase": what to do if there is no answer after then_in_days days (3 to 7; 14 or more for "nurture"; at least 8 after a "chase", which runs a week). Choose a different step from the first one, under the same rules as above, with a template they have not had.
+  - After "team", "reply_now", "nurture" or "stop", or when nothing should follow: "none", "", "" and 0.`;

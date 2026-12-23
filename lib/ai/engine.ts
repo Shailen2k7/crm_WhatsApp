@@ -35,13 +35,14 @@ import {
   type BookResult, type MeetingLite, type SlotList,
 } from './booking';
 import {
-  checkDecision, isAiMessage, isAustraliaChat, think as realThink, QUALIFY_TEMPLATES,
+  checkDecision, gotAusOpen, isAiMessage, isAustraliaChat, keepWarm, think as realThink, QUALIFY_TEMPLATES,
   type ChatContext, type ChatFile, type ChatMessage, type Checked, type LeadFacts, type Thinker,
   CLOCK_RE, TIME_HINT_RE, givesClockTime,
 } from './brain';
 import { loadLearned, learnedBlock } from './learned';
 import { asksForCv, isManualLead } from '@/lib/manual-leads';
 import { applyAus } from '@/lib/aus/james';
+import { addCost, spentToday, usd, ASSISTANT_SAVER_USD, SAVER_MODEL } from './cost';
 import { NOT_ELIGIBLE_MESSAGE, JOB_SEEKER_MESSAGE, JOB_SEEKER_AUS_MESSAGE, DOCTOR_ROUTE_MESSAGE, DENTIST_ROUTE_MESSAGE } from './playbook';
 import { type FollowUpEntry,
   loadConfig, loadIndex, loadState, loadStates, record, saveIndex, saveState,
@@ -174,12 +175,23 @@ interface Run {
   ws: string; now: number; config: AiConfig; idx: AiIndex; aiUser: string | null; report: RunReport;
   /** Shailen's taught answers, rendered once per run. */
   learned?: string;
+  /** The day's Claude bill has reached its limit: answer with the cheaper model (lib/ai/cost.ts). */
+  saver?: boolean;
+  /** Dollars spent on Claude in this run. */
+  spend: number;
 }
 
 const ms = (iso: string | null | undefined) => (iso ? new Date(iso).getTime() : 0);
 const nameOf = (lead: LeadFacts | null, phone: string) => lead?.full_name?.trim() || phone;
 
 // ---- the run ------------------------------------------------------------------
+
+/** Claude forgets the cached instructions after an hour without use; a ping goes at 50 minutes, for 4 hours after the last chat. */
+const WARM_AFTER_MS = 50 * 60_000;
+const WARM_LOST_MS = 59 * 60_000;
+const WARM_FOR_MS = 4 * 3_600_000;
+/** Tests bring their own thinker: then nothing is sent to Claude here. */
+const deps0 = (opts: { deps?: Partial<EngineDeps> }) => !opts.deps?.think;
 
 export async function runAssistant(opts: {
   admin: Admin; durable: Admin; ctx: RunContext; deps?: Partial<EngineDeps>; now?: number;
@@ -203,6 +215,8 @@ export async function runAssistant(opts: {
     deps: { ...realDeps, ...(opts.deps || {}) },
     aiUser: (adminRow?.user_id as string | undefined) ?? null,
     learned: learnedBlock(await loadLearned(admin, ws).catch(() => [])),
+    saver: (await spentToday(admin, ws, now).catch(() => ({ total: 0 }))).total >= ASSISTANT_SAVER_USD,
+    spend: 0,
   };
   if (!run.aiUser) return { ...report, skipped: 'no admin to send as' };
 
@@ -242,6 +256,17 @@ export async function runAssistant(opts: {
         handleChat(run, c).catch((e) => { report.errors.push(`${c.id.slice(0, 8)}: ${e instanceof Error ? e.message : 'failed'}`); })));
     }
 
+    // 2b. Chats paused for almost an hour: keep the instructions in Claude's memory (cheaper than loading them again).
+    if (!run.saver && deps0(opts) && ctx.elapsedMs() < 8_000) {
+      for (const kind of ['gtv', 'aus'] as const) {
+        const w = idx.warm?.[kind];
+        const age = now - ms(w?.touched);
+        if (!w || age < WARM_AFTER_MS || age > WARM_LOST_MS || now - ms(w.used) > WARM_FOR_MS || istHour(now) < 8 || istHour(now) >= 23) continue;
+        try { const u = await keepWarm(run.learned, kind === 'aus', 6_000); run.spend += usd(u.model, u); w.touched = new Date(now).toISOString(); }
+        catch (e) { console.error('[assistant] keep warm', e instanceof Error ? e.message : e); }
+      }
+    }
+
     // 3. Housekeeping, when there is time left.
     if (ctx.hasTime()) await releaseHolds(run).catch((e) => { report.errors.push(`holds: ${e instanceof Error ? e.message : 'failed'}`); });
     if (ctx.hasTime() && config.followUps) await enrolEligible(run).catch((e) => { report.errors.push(`enrol: ${e instanceof Error ? e.message : 'failed'}`); });
@@ -253,6 +278,7 @@ export async function runAssistant(opts: {
     if (ctx.hasTime() && config.followUps) await sendFollowUps(run).catch((e) => { report.errors.push(`follow-ups: ${e instanceof Error ? e.message : 'failed'}`); });
   } finally {
     await saveIndex(durable, ws, idx).catch((e) => { report.errors.push(`index: ${e instanceof Error ? e.message : 'failed'}`); });
+    await addCost(durable, ws, 'assistant', run.spend, now);
   }
   return report;
 }
@@ -338,7 +364,10 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
   if (timeoutMs < 6_000) return;                       // not enough of this run left; the next one takes it
   state.claim = { inboundId: newest.id, attempts };
   await saveState(durable, ws, conv.id, state);
-  const thought = await deps.think(chat, { signal: run.ctx.signal, timeoutMs });
+  const thought = await deps.think(chat, { signal: run.ctx.signal, timeoutMs, model: run.saver ? SAVER_MODEL : undefined, onUsage: (u) => {
+    run.spend += usd(u.model, u);
+    if (!run.saver) (idx.warm ??= {})[australia ? 'aus' : 'gtv'] = { used: new Date(now).toISOString(), touched: new Date(now).toISOString() };
+  } });
 
   if (!thought.ok) {
     report.errors.push(`${name}: ${thought.error}`);
@@ -388,7 +417,7 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
     return settle(null, '');
   }
   // AUSTRALIA only (21 Dec 2026): the guide picture goes with the reply, and James's route goes on the lead.
-  if (australia && !callCheck && thought.decision.aus) await applyAus(run, conv, state, lead, name, thought.decision.aus, checked.kind === 'reply' ? plan.steps : null, thought.decision.other_person);
+  if (australia && !callCheck && thought.decision.aus) await applyAus(run, conv, state, lead, name, thought.decision.aus, checked.kind === 'reply' ? plan.steps : null, thought.decision.other_person, gotAusOpen(messages));
   state.plan = { inboundId: newest.id, madeAt: new Date(now).toISOString(), kind: checked.kind, steps: plan.steps };
   state.slotTaken = undefined;
   await settle(null, '');

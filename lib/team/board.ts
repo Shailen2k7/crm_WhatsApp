@@ -182,7 +182,7 @@ export async function buildBoard(admin: SupabaseClient, ws: string, now: number)
       done: oliToday.slice().reverse().slice(0, 8).map((x) => ({ at: x.at, text: `${x.to !== 'Oliver' ? `→ ${x.to}: ` : ''}${short(x.text, 120)}`, leadId: x.leadId })),
       next: [
         ...Object.entries(GROUP_LABEL).map(([k, label]) => ({ at: '', text: `${k[0]} · ${label}: ${groups[k] || 0}` })),
-        { at: '', text: lastRun ? `${Math.max(0, lastRun.due - lastRun.decided)} leads changed or due for a fresh look (32 every 10 minutes)` : 'First run 10 minutes after the upload' },
+        { at: '', text: lastRun ? `${Math.max(0, lastRun.due - lastRun.decided)} leads to read (only chats that changed)${lastRun.note ? ` · ${lastRun.note}` : ''}` : 'First run 10 minutes after the upload' },
         ...(coach ? coach.focus.slice(0, 2).map((f) => ({ at: coach.at, text: `Arthur's priority: ${short(f, 110)}` })) : []),
       ],
       note: `${oliverOn ? 'Switch on: his steps are carried out' : 'Switch off: trial mode, nothing is sent'} · Riya hand-overs ${riya.enabled ? `on, ${riyaToday} of ${riya.cap} today` : 'off'}`,
@@ -308,6 +308,7 @@ export async function ownerOf(admin: SupabaseClient, ws: string, conv: string, n
   if (has(RULE.afterCall)) return { owner: 'George', text: 'after-call follow-up' };
   if (has('aus_a') || has('new_lead_first_aus')) return { owner: 'Lucy', text: 'Australia follow-ups' };
   if (has('qualifier')) return { owner: 'Harriet', text: 'waiting for their profile' };
+  if (has(RULE.offers)) return { owner: 'Emily', text: 'New Year or Australia offer' };
   if (has(RULE.nurture)) return { owner: 'Emily', text: 'nurture' };
   const d = plans.get(leadId);
   if (d) {

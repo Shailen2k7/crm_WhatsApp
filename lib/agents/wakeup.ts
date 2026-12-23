@@ -30,7 +30,7 @@ const MAX_WAKES = 6;
 const CALL_REST_MS = 12 * DAY;             // George's after-call messages come first
 const LEAD_MAX_AGE = 365 * DAY;
 
-async function chunks<T>(ids: string[], size: number, f: (c: string[]) => PromiseLike<{ data: unknown; error: { message: string } | null }>): Promise<T[]> {
+export async function chunks<T>(ids: string[], size: number, f: (c: string[]) => PromiseLike<{ data: unknown; error: { message: string } | null }>): Promise<T[]> {
   const parts = Array.from({ length: Math.ceil(ids.length / size) }, (_, i) => ids.slice(i * size, i * size + size));
   const out: T[] = [];
   for (let i = 0; i < parts.length; i += 8) {

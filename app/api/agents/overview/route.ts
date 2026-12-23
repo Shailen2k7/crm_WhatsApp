@@ -8,7 +8,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { aiCaller } from '@/lib/ai/auth';
-import { AGENT_RULE_KEYS, loadAgents, saveAgents, loadRules, sentToday, type AgentRuleKey } from '@/lib/agents/common';
+import { COST_SOURCES, loadCosts } from '@/lib/ai/cost';
+import { AGENT_RULE_KEYS, istDay, loadAgents, saveAgents, loadRules, sentToday, type AgentRuleKey } from '@/lib/agents/common';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -21,6 +22,12 @@ export async function GET() {
   try {
     const now = Date.now();
     const [store, rules] = await Promise.all([loadAgents(admin, who.ws), loadRules(admin, who.ws)]);
+    const costs = await loadCosts(admin, who.ws).then((all) => {
+      const d = istDay(now);
+      const of = (day: string) => COST_SOURCES.reduce((n, s) => n + (all[s][day] || 0), 0);
+      const days = [...new Set(COST_SOURCES.flatMap((s) => Object.keys(all[s])))].filter((x) => x !== d).sort().reverse().slice(0, 6);
+      return { today: { assistant: all.assistant[d] || 0, agents: all.agents[d] || 0, oliver: all.oliver[d] || 0, total: of(d) }, days: days.map((day) => ({ day, total: of(day) })) };
+    }).catch(() => null);
     const today = await Promise.all(AGENT_RULE_KEYS.map(async (k) => [k, await sentToday(admin, who.ws, k, now)] as const));
     return NextResponse.json({
       ok: true, isAdmin: who.isAdmin,
@@ -32,6 +39,7 @@ export async function GET() {
       coachDays: store.coach.map((c) => c.day).reverse(),
       notesRead: Object.keys(store.notes).length,
       usage: store.usage || null,
+      costs,
     });
   } catch (e) {
     return NextResponse.json({ ok: false, error: e instanceof Error ? e.message : 'Could not load the agents.' }, { status: 500 });
