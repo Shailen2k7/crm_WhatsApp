@@ -8,8 +8,9 @@
 //                    (written to relay_settings "oliver_chase"; the Assistant's
 //                    own run picks it up, lib/ai/engine.ts enrolFromOliver)
 //   send_template  → sent now, one approved template, by Oliver
-//   qualify        → qq1 (Harriet's three quick questions) once approved; until
-//                    then a profile call by Riya for an Indian number
+//   qualify        → left to Harriet when she is on and the person is one of hers
+//                    (lib/ai/harriet.ts): she sends qq1 at her own pace. Otherwise a
+//                    profile call by Riya for an Indian number. Oliver never sends qq1.
 //   ai_call        → Riya: purpose "book" (profile seen) or "profile" (no CV:
 //                    she asks about their work and books only if they fit)
 //   team, reply_now, nurture, wait, stop → nothing here (the Team page shows
@@ -31,6 +32,7 @@ import {
 } from '@/lib/agents/common';
 import type { RunContext } from '@/lib/automation/run-context';
 import { agentNote } from '@/lib/team/notes';
+import { harrietAsks, QUALIFY_MAX_AGE_MS, type HarrietLead } from '@/lib/ai/harriet';
 import { asksForCv, isManualLead } from '@/lib/manual-leads';
 import { loadPlanner, loadDecisions, entriesOf, type IdxEntry, type PlanDecision } from './planner';
 import { handToRiya, riyaAuto, agentQueuedToday, type RiyaAsk } from '@/lib/team/riya';
@@ -103,12 +105,14 @@ export async function runOliver(opts: {
 
   const cap = rule?.cap || 40;
   let sendsLeft = live ? cap - await sentToday(admin, ws, RULE.oliver, now) : 0;
-  const [tplRes, riya, chaseRow] = await Promise.all([
+  const [tplRes, riya, chaseRow, harrietRow] = await Promise.all([
     admin.from('relay_templates').select('name, variable_count').eq('workspace_id', ws),
     riyaAuto(admin, ws),
     admin.from('relay_settings').select('value').eq('workspace_id', ws).eq('key', OLIVER_CHASE_KEY).maybeSingle(),
+    admin.from('relay_automations').select('enabled').eq('workspace_id', ws).eq('key', 'qualifier').maybeSingle(),
   ]);
   const approved = new Map(((tplRes.data || []) as { name: string; variable_count: number | null }[]).map((t) => [t.name, t.variable_count ?? 1]));
+  const harrietOn = approved.has('qq1') && !!(harrietRow.data as { enabled: boolean } | null)?.enabled;
   let chase: Record<string, ChaseAsk> = {};
   try { chase = (JSON.parse((chaseRow.data as { value: string } | null)?.value || '{}') as { items?: Record<string, ChaseAsk> }).items || {}; } catch { chase = {}; }
   let chaseChanged = false;
@@ -162,11 +166,18 @@ export async function runOliver(opts: {
 
     // ---- a template now (or qq1 for the quick questions) ----------------------------------
     if (d.action === 'send_template' || d.action === 'qualify') {
-      let template = d.action === 'qualify' ? 'qq1' : d.template;
-      if (d.action === 'qualify' && !approved.has('qq1')) {
-        // Until qq1 is approved: Riya asks the same questions on the phone (Indian mobiles only).
-        if ((d.indian ?? /^\+91[6-9]\d{9}$/.test(c.phone_e164)) && !d.australia) { asks.push({ from: 'oliver', leadId: d.leadId, conv: c.id, name: d.name, why: `${short(d.reason, 140)} (profile call: qq1 is not approved yet)`, at: d.at, purpose: 'profile', d }); continue; }
-        drop(d, 'qq1 is not approved yet'); continue;
+      const template = d.template;
+      if (d.action === 'qualify' || template === 'qq1') {
+        // The quick questions are Harriet's: one sender, one daily limit (Shailen, 23 Dec 2026).
+        if (harrietOn) {
+          const { data: hl, error: hErr } = await admin.from('leads').select('eligibility, visa_type, tags, stage, created_at, profile_received').eq('id', d.leadId).maybeSingle();
+          if (hErr) { later(d, 'could not check Harriet\'s list'); continue; }
+          const h = hl as (HarrietLead & { created_at: string; profile_received: string | null }) | null;
+          if (h && !h.profile_received && now - ms(h.created_at) < QUALIFY_MAX_AGE_MS && harrietAsks(h)) { drop(d, 'Harriet asks them the quick questions'); continue; }
+        }
+        // Not one of hers, or she is off: Riya asks the same questions on the phone (Indian mobiles only).
+        if ((d.indian ?? /^\+91[6-9]\d{9}$/.test(c.phone_e164)) && !d.australia) { asks.push({ from: 'oliver', leadId: d.leadId, conv: c.id, name: d.name, why: `${short(d.reason, 140)} (profile call)`, at: d.at, purpose: 'profile', d }); continue; }
+        drop(d, 'not on Harriet\'s list, and Riya calls Indian mobiles only'); continue;
       }
       if (!template || !approved.has(template)) { drop(d, `template ${template || '(none)'} is not approved`); continue; }
       if ((approved.get(template) ?? 1) > 1) { drop(d, `${template} needs more than a name`); continue; }

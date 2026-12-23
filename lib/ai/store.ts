@@ -102,7 +102,7 @@ export interface AiIndex {
   /** Call-booking follow-ups sent on one IST day, for the daily cap. */
   followSent?: { day: string; n: number; /** Not before this: the messages are spread out. */ nextAt?: string };
   /** The Qualifier's list for one IST day (the 3 quick questions to people with no CV) and how many went. */
-  qualify?: { day: string; queue: { leadId: string; conv: string; phone: string; name: string }[]; sent: number; built: number };
+  qualify?: { day: string; queue: { leadId: string; conv: string; phone: string; name: string }[]; sent: number; built: number; nextAt?: string };
   /** AI phone calls already followed up on WhatsApp: ai_calls id → when. */
   aiCallsDone?: Record<string, string>;
   /** Oliver's chase requests already taken (lib/planner/act.ts → "oliver_chase"): chat id → request time. */

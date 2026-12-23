@@ -213,7 +213,7 @@ export async function buildBoard(admin: SupabaseClient, ws: string, now: number)
     },
     harriet: {
       on: !!on.get('qualifier'),
-      now: on.get('qualifier') ? `${idx.qualify?.queue.length || 0} people on today's list` : 'Off · needs the qq1 template',
+      now: on.get('qualifier') ? `${idx.qualify?.queue.length || 0} people on today's list` : 'Off',
       stat: `${harrietToday} asked today`,
       done: done('Harriet'),
       next: [...(idx.qualify?.queue || []).slice(0, 6).map((q) => ({ at: '', text: first(q.name), leadId: q.leadId })),

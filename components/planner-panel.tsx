@@ -110,7 +110,7 @@ export function PlannerPanel({ isMobile, onOpenChat, embedded }: { isMobile: boo
           <Tile label="AI calls suggested" value={ov.counts.ai_call || 0} />
         </div>
 
-        <SectionCard title="Harriet · quick questions" hint="People who never sent a CV get one message asking their field and role, years of experience and highest qualification. Their answer gets the verdict from the Assistant, and eligible people go on the call-booking chase.">
+        <SectionCard title="Harriet · quick questions" hint="Quiet leads whose eligibility nobody knows, and who never sent a CV, get one message (one every 24 minutes) asking their field and role, years of experience and highest qualification. Their answer gets the verdict from the Assistant, and eligible people go on the call-booking chase.">
           <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
             <div style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: 'var(--ink-2)', lineHeight: 1.6 }}>
               Template <b>{q.template}</b>: {q.templateReady ? 'approved and synced' : 'not approved yet — it waits for it'} · up to {num(q.cap)} a day, 10am–7pm IST · asked so far {num(q.totalAsked)}

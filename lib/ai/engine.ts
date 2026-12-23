@@ -34,6 +34,7 @@ import {
   bookSlot, describeSlot, freeSlots, meetingsFor, rescheduleMeeting,
   type BookResult, type MeetingLite, type SlotList,
 } from './booking';
+import { harrietAsks, QUALIFY_GAP_MS, QUALIFY_MAX_AGE_MS, QUALIFY_MIN_AGE_MS } from './harriet';
 import {
   checkDecision, gotAusOpen, isAiMessage, isAustraliaChat, keepWarm, think as realThink, QUALIFY_TEMPLATES,
   type ChatContext, type ChatFile, type ChatMessage, type Checked, type LeadFacts, type Thinker,
@@ -1109,29 +1110,19 @@ async function chaseAfterAiCalls(run: Run): Promise<void> {
 // the call-booking chase like anyone else.
 //   * switch: relay_automations key "qualifier" (template, daily cap); off = nothing
 //   * once per person ever (relay_automation_sent key "qualifier")
-//   * 10am–7pm IST, up to the daily cap (default 40), 5 per run, best leads first:
-//     form said "eligible", then no verdict, then "others"; newest first
+//   * 10am–7pm IST, up to the daily cap, one every 24 minutes (Shailen, 23 Dec 2026)
+//   * only people whose eligibility nobody knows (harrietAsks, lib/ai/harriet.ts); people
+//     who have written to us before come first, then the newest
 //   * never: a CV already in, a verdict from a CV, IFV, Australia or LinkedIn leads,
 //     Hot / Won / Junk / Lost, STOP, a "no", a call booked or held, anyone in the
 //     call-booking chase, anyone messaged in the last 3 days or by any automation
 //     in the last 20 hours, or held by WhatsApp's healthy-ecosystem rule.
 export const QUALIFIER_KEY = 'qualifier';
-const QUALIFY_PER_RUN = 5;
+const QUALIFY_PER_RUN = 1;
 const QUALIFY_QUIET_MS = 3 * 86_400_000;
-const QUALIFY_MIN_AGE_MS = 10 * 86_400_000;
-const QUALIFY_MAX_AGE_MS = 150 * 86_400_000;
-/** Eligibility that came from the ad form, not from anyone reading a CV. */
-const FORM_ELIGIBILITY = new Set(['rule', 'derived', 'whatsapp']);
 type QualifyItem = { leadId: string; conv: string; phone: string; name: string };
 
 type QualifyLead = { id: string; full_name: string | null; visa_type: string | null; tags: string[] | null; eligibility: string | null; eligibility_source: string | null; stage: string | null; created_at: string };
-const qualifyRank = (l: Pick<QualifyLead, 'eligibility'>) => (l.eligibility === 'eligible' ? 0 : !l.eligibility ? 1 : 2);
-function qualifies(l: Pick<QualifyLead, 'eligibility' | 'eligibility_source' | 'visa_type' | 'tags' | 'stage'>): boolean {
-  const unknown = !l.eligibility || l.eligibility === 'others' || (l.eligibility === 'eligible' && FORM_ELIGIBILITY.has(l.eligibility_source || ''));
-  return unknown && ['cold', 'not_responding'].includes(l.stage || '')
-    && !/ifv|innovator/i.test(l.visa_type || '')
-    && !(l.tags || []).some((t) => t === 'australia' || /linked\s*-?\s*in/i.test(t || ''));
-}
 
 async function buildQualifyQueue(run: Run, cap: number): Promise<QualifyItem[]> {
   const { admin, ws, now, idx } = run;
@@ -1140,7 +1131,8 @@ async function buildQualifyQueue(run: Run, cap: number): Promise<QualifyItem[]> 
     const { data, error } = await admin.from('leads')
       .select('id, full_name, visa_type, tags, eligibility, eligibility_source, stage, created_at')
       .is('created_by', null)                                    // added by hand: never asked for a CV or profile
-      .eq('workspace_id', ws).eq('is_sample', false).is('retired_at', null).not('profile_received', 'is', true)
+      .eq('workspace_id', ws).eq('is_sample', false).is('retired_at', null).is('profile_received', null)   // text: 'cv', 'linkedin' or 'both' once a profile came in
+     
       .in('stage', ['cold', 'not_responding'])
       .gte('created_at', new Date(now - QUALIFY_MAX_AGE_MS).toISOString()).lte('created_at', new Date(now - QUALIFY_MIN_AGE_MS).toISOString())
       .order('created_at', { ascending: false }).range(from, from + 999);
@@ -1148,14 +1140,14 @@ async function buildQualifyQueue(run: Run, cap: number): Promise<QualifyItem[]> 
     rows.push(...((data || []) as QualifyLead[]));
     if ((data || []).length < 1000) break;
   }
-  const leads = rows.filter(qualifies);
+  const leads = rows.filter(harrietAsks);
   if (!leads.length) return [];
   const ids = leads.map((l) => l.id);
 
-  type Conv = { id: string; lead_id: string; phone_e164: string; last_message_at: string | null };
+  type Conv = { id: string; lead_id: string; phone_e164: string; last_message_at: string | null; last_inbound_at: string | null };
   const [asked, convs, meetings, supp] = await Promise.all([
     inChunks<{ lead_id: string }>(ids, 150, (c) => admin.from('relay_automation_sent').select('lead_id').eq('workspace_id', ws).eq('automation_key', QUALIFIER_KEY).in('lead_id', c)),
-    inChunks<Conv>(ids, 150, (c) => admin.from('relay_conversations').select('id, lead_id, phone_e164, last_message_at').eq('workspace_id', ws).in('lead_id', c)),
+    inChunks<Conv>(ids, 150, (c) => admin.from('relay_conversations').select('id, lead_id, phone_e164, last_message_at, last_inbound_at').eq('workspace_id', ws).in('lead_id', c)),
     inChunks<{ lead_id: string }>(ids, 150, (c) => admin.from('meetings').select('lead_id').eq('workspace_id', ws).in('lead_id', c)),
     admin.from('relay_suppressions').select('phone_e164').eq('workspace_id', ws).limit(5000),
   ]);
@@ -1176,8 +1168,9 @@ async function buildQualifyQueue(run: Run, cap: number): Promise<QualifyItem[]> 
   const docs = await inChunks<{ conversation_id: string }>(pool.map((l) => convByLead.get(l.id)!.id), 150, (c) => admin.from('relay_messages')
     .select('conversation_id').in('conversation_id', c).eq('direction', 'in').eq('media_type', 'document').limit(2000));
   const sentCv = new Set(docs.map((d) => d.conversation_id));
+  const replied = (l: QualifyLead) => (convByLead.get(l.id)!.last_inbound_at ? 0 : 1);   // people who have written to us before come first
   return pool.filter((l) => !sentCv.has(convByLead.get(l.id)!.id))
-    .sort((a, b) => qualifyRank(a) - qualifyRank(b) || ms(b.created_at) - ms(a.created_at))
+    .sort((a, b) => replied(a) - replied(b) || ms(b.created_at) - ms(a.created_at))
     .slice(0, cap * 2)
     .map((l) => { const c = convByLead.get(l.id)!; return { leadId: l.id, conv: c.id, phone: c.phone_e164, name: l.full_name || 'Customer' }; });
 }
@@ -1203,13 +1196,14 @@ async function runQualifier(run: Run): Promise<void> {
     return;                                                                       // sending starts on the next run
   }
   const q = idx.qualify;
+  if (q.nextAt && now < ms(q.nextAt)) return;
   let n = 0;
   while (q.queue.length && q.sent < cap && n < QUALIFY_PER_RUN && ctx.hasTime()) {
     const item = q.queue.shift() as QualifyItem;
     const at = new Date(now).toISOString();
     const [state, leadRes, convRes, suppRes, meetings, autoRes, saidRes, docRes, eco] = await Promise.all([
       loadState(admin, ws, item.conv),
-      admin.from('leads').select('full_name, visa_type, tags, eligibility, eligibility_source, stage, retired_at, profile_received').eq('id', item.leadId).maybeSingle(),
+      admin.from('leads').select('full_name, visa_type, tags, eligibility, eligibility_source, stage, retired_at, profile_received, created_by').eq('id', item.leadId).maybeSingle(),
       admin.from('relay_conversations').select('last_message_at').eq('id', item.conv).maybeSingle(),
       admin.from('relay_suppressions').select('id').eq('workspace_id', ws).eq('phone_e164', item.phone).limit(1),
       meetingsFor(admin, ws, { leadId: item.leadId, phoneE164: item.phone, email: null }),
@@ -1220,8 +1214,8 @@ async function runQualifier(run: Run): Promise<void> {
       admin.from('relay_messages').select('id').eq('conversation_id', item.conv).eq('direction', 'in').eq('media_type', 'document').limit(1),
       ecosystemStatesByConv(admin, [item.conv], now),
     ]);
-    const lead = leadRes.data as (QualifyLead & { retired_at: string | null; profile_received: boolean | null }) | null;
-    if (!lead || lead.retired_at || lead.profile_received || !qualifies(lead)) continue;
+    const lead = leadRes.data as (QualifyLead & { retired_at: string | null; profile_received: string | null; created_by: string | null }) | null;
+    if (!lead || lead.retired_at || lead.profile_received || isManualLead(lead) || !harrietAsks(lead)) continue;
     if ((suppRes.data || []).length || meetings.length || (docRes.data || []).length) continue;
     if (state.noChase || state.status !== 'active' || state.plan || idx.followUps[item.conv]) continue;
     if (((saidRes.data || []) as { body: string }[]).some((m) => NO_CHASE_RE.test(m.body || ''))) continue;
@@ -1243,6 +1237,7 @@ async function runQualifier(run: Run): Promise<void> {
     n++;
     if (sent.ok || sent.timedOut) {
       q.sent += 1;
+      q.nextAt = new Date(now + QUALIFY_GAP_MS).toISOString();
       report.qualified = (report.qualified || 0) + 1;
       record(idx, state, { conversationId: item.conv, name: item.name, kind: 'qualify', note: `No CV yet: asked the 3 quick questions (${template}). Their answer gets the verdict.` }, at);
       await saveState(durable, ws, item.conv, state);
