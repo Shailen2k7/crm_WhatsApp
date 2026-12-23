@@ -63,6 +63,9 @@ export interface ChatContext {
 
 /** A clock time ("2:45", "4 pm", "at 6"): they have said when they can talk. */
 export const CLOCK_RE = /\b(\d{1,2}\s*[:.]\s*\d{2}(?!\d)|\d{1,2}\s*(am|pm|a\.m|p\.m|o'?\s?clock|baje)\b|(at|around|by|after|before)\s+\d{1,2}(?![\d%/-]))/i;
+const DURATION_RE = /\b(at|around|by|after|before)\s+\d+\s*\+?\s*(years?|yrs?|months?|weeks?|days?|lakhs?|points?|bands?|each)\b/gi;
+/** They named a clock time. "Test taken before 7 years" is not one (jaydev, 23 Dec 2026). */
+export const givesClockTime = (text: string | null | undefined): boolean => CLOCK_RE.test((text || '').replace(DURATION_RE, ' '));
 /** Any sign that a call time is being arranged. Only decides whether the chat is worth reading. */
 export const TIME_HINT_RE = new RegExp(`${CLOCK_RE.source}|\\b(today|tomorrow|tmrw|tmr|tonight|morning|afternoon|evening|weekend|any\\s?time|kal|aaj|(mon|tues|wednes|thurs|fri|satur|sun)day)\\b`, 'i');
 

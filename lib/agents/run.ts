@@ -9,6 +9,7 @@ import { loadIndex } from '@/lib/ai/store';
 import { loadAgents, saveAgents, loadRules, RULE, istDay, istHour, type Admin } from './common';
 import { runShowup } from './showup';
 import { runNurture } from './nurture';
+import { runWakeUp, wakeDue } from './wakeup';
 import { runScreener } from './screener';
 import { coachDue, runCoach } from './coach';
 import { handToRiya, riyaAuto, type RiyaAsk } from '@/lib/team/riya';
@@ -36,6 +37,10 @@ export async function runAgents(opts: { admin: Admin; durable: Admin; ctx: RunCo
       // The day's nurture list (Claude picks a message per person) gets a run to itself.
       const n = await runNurture({ admin, durable, ctx, ws, now, store, rules, followUps: idx.followUps || {} });
       report.nurture = n;
+    } else if (!opts.only && rules.get(RULE.nurture)?.enabled && wakeDue(store, now) && Math.floor(now / 300_000) % 3 === 0) {
+      // So does her list of quiet people to wake up: at most one run in three, so if it ever fails the other agents still work.
+      try { report.wake = await runWakeUp({ admin, durable, ctx, ws, now, store, rule: rules.get(RULE.nurture), followUps: idx.followUps || {} }); }
+      catch (e) { report.wake = { error: e instanceof Error ? e.message : 'failed' }; }
     } else {
       const followUps = idx.followUps || {};
       // CHARLOTTE first: a booking made a minute ago should be asked for LinkedIn on this run.
@@ -69,6 +74,10 @@ export async function runAgents(opts: { admin: Admin; durable: Admin; ctx: RunCo
       if (opts.only !== 'nurture_build' && ctx.hasTime()) {
         try { report.australia = await runAustralia({ admin, durable, ctx, ws, now, store, rules, followUps }); }
         catch (e) { report.australia = { error: e instanceof Error ? e.message : 'failed' }; }
+      }
+      if (!opts.only && !wakeDue(store, now) && ctx.hasTime()) {
+        try { report.wake = await runWakeUp({ admin, durable, ctx, ws, now, store, rule: rules.get(RULE.nurture), followUps }); }
+        catch (e) { report.wake = { error: e instanceof Error ? e.message : 'failed' }; }
       }
       if (ctx.hasTime()) {
         if (opts.only === 'nurture_build') store.nurture = undefined;

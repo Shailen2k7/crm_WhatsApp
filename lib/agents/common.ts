@@ -57,6 +57,8 @@ export interface AgentsStore {
   notes: Record<string, NoteRead>;               // meetingId → what the call notes say
   todo: TodoItem[];                              // things only Shailen can do (callbacks promised on calls)
   nurture?: { day: string; queue: NurtureItem[]; sent: number; built: number; picked: NurtureItem[] };
+  /** Emily's wake-up messages for today (lib/agents/wakeup.ts). */
+  wake?: { day: string; queue: NurtureItem[]; sent: number };
   coach: CoachReport[];
   /** The Coach's gathered brief, waiting for the next run to be written up (see coach.ts). */
   coachPrep?: { at: string; user: string; numbers: Record<string, number | string> };
@@ -117,7 +119,9 @@ export async function loadRules(admin: Admin, ws: string): Promise<Map<AgentRule
 export async function sentToday(admin: Admin, ws: string, rule: AgentRuleKey, now: number): Promise<number> {
   const midnight = new Date(`${istDay(now)}T00:00:00+05:30`).toISOString();
   const { count } = await admin.from('relay_automation_sent').select('id', { count: 'exact', head: true })
-    .eq('workspace_id', ws).like('automation_key', `${rule}%`).eq('ok', true).gte('sent_at', midnight);
+    .eq('workspace_id', ws).like('automation_key', `${rule}%`)
+    .not('automation_key', 'like', `${RULE.nurture}:wake%`)                          // the wake-ups have a limit of their own
+    .eq('ok', true).gte('sent_at', midnight);
   return count ?? 0;
 }
 
@@ -127,13 +131,13 @@ export interface Person { leadId: string; conv: string; phone: string; name: str
  * Returns why this person must NOT get an automated message now, or null when
  * it is safe. Every agent asks this immediately before it claims and sends.
  */
-export async function blockedReason(admin: Admin, ws: string, p: Person, now: number, opts: { followUps: Record<string, unknown> }): Promise<string | null> {
+export async function blockedReason(admin: Admin, ws: string, p: Person, now: number, opts: { followUps: Record<string, unknown>; auto?: 'ignoreInvite' | 'ignore' }): Promise<string | null> {
   const [leadRes, suppRes, stateRow, autoRes, saidRes, eco] = await Promise.all([
     admin.from('leads').select('stage, retired_at').eq('id', p.leadId).maybeSingle(),
     admin.from('relay_suppressions').select('id').eq('workspace_id', ws).eq('phone_e164', p.phone).limit(1),
     loadState(admin, ws, p.conv),
-    admin.from('relay_messages').select('id').eq('conversation_id', p.conv).eq('direction', 'out').is('sent_by', null)
-      .neq('status', 'failed').gte('created_at', new Date(now - CROSS_ENGINE_GAP_MS).toISOString()).limit(1),
+    admin.from('relay_messages').select('id, body').eq('conversation_id', p.conv).eq('direction', 'out').is('sent_by', null)
+      .neq('status', 'failed').gte('created_at', new Date(now - CROSS_ENGINE_GAP_MS).toISOString()).limit(20),
     admin.from('relay_messages').select('body').eq('conversation_id', p.conv).eq('direction', 'in').not('body', 'is', null)
       .order('created_at', { ascending: false }).limit(40),
     ecosystemStatesByConv(admin, [p.conv], now),
@@ -146,8 +150,11 @@ export async function blockedReason(admin: Admin, ws: string, p: Person, now: nu
   if (stateRow.status !== 'active') return 'the Assistant handed this chat to the team';
   if (opts.followUps[p.conv]) return 'the Assistant is already chasing them for a call';
   if (((saidRes.data || []) as { body: string }[]).some((m) => NO_CHASE_RE.test(m.body || ''))) return 'said no / not now';
-  if ((autoRes.data || []).length) return 'got an automated message in the last 20 hours';
-  if (heldByEcosystem(eco.get(p.conv), now)) return 'Meta is limiting messages to them for now';
+  // The WhatsApp Channel invite is not a follow-up: it must not hold the Australia chase back (Shailen, 23 Dec 2026).
+  const autos = ((autoRes.data || []) as { body: string | null }[]).filter((m) => !(opts.auto === 'ignoreInvite' && /official WhatsApp Channel/i.test(m.body || '')));
+  if (opts.auto !== 'ignore' && autos.length) return 'got an automated message in the last 20 hours';
+  // Meta's limit is on templates; an answer inside the open 24-hour chat ('ignore') is not held by it.
+  if (opts.auto !== 'ignore' && heldByEcosystem(eco.get(p.conv), now)) return 'Meta is limiting messages to them for now';
   return null;
 }
 

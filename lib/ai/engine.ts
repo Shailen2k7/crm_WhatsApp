@@ -37,9 +37,10 @@ import {
 import {
   checkDecision, isAiMessage, isAustraliaChat, think as realThink, QUALIFY_TEMPLATES,
   type ChatContext, type ChatFile, type ChatMessage, type Checked, type LeadFacts, type Thinker,
-  CLOCK_RE, TIME_HINT_RE,
+  CLOCK_RE, TIME_HINT_RE, givesClockTime,
 } from './brain';
 import { loadLearned, learnedBlock } from './learned';
+import { asksForCv, isManualLead } from '@/lib/manual-leads';
 import { applyAus } from '@/lib/aus/james';
 import { NOT_ELIGIBLE_MESSAGE, JOB_SEEKER_MESSAGE, JOB_SEEKER_AUS_MESSAGE, DOCTOR_ROUTE_MESSAGE, DENTIST_ROUTE_MESSAGE } from './playbook';
 import { type FollowUpEntry,
@@ -69,21 +70,37 @@ const THINK_TIMEOUT_MS = 16_000;
 const HOLD_RELEASE_MS = 12 * 3_600_000;
 const HOLD_EXPIRE_MS = 14 * 86_400_000;
 // Shailen, 4 Dec 2026: booking calls with eligible and highly eligible people is the top
-// priority, so they are chased until they book or say no. The wait before each step,
-// counted from the last message either way: cbr1 2 days, cbr2 1, cbr3 1, then the
-// talent series (his own templates) 3, 4, 5 and 7 days. A talent template that is not
-// approved and synced yet is simply waited for.
-const FOLLOW_UP_GAPS_MS = [2, 1, 1, 3, 4, 5, 7].map((d) => d * 86_400_000);
-export const FOLLOW_UP_TEMPLATES = ['cbr1', 'cbr2', 'cbr3', 'talent1', 'talent2', 'talent3', 'talent4'];
+// priority, so they are chased until they book or say no. Shailen, 23 Dec 2026: every
+// day, not every few days, asking for a time, giving the meeting link, and asking for the
+// CV or LinkedIn when we have neither. One step a day, counted from the last message
+// either way (22 hours, so it stays inside the same working day). A talent template
+// (his own) that is not approved and synced yet is simply waited for.
+const DAILY_GAP_MS = 22 * 3_600_000;
+export const FOLLOW_UP_TEMPLATES = ['cbr1', 'gtveligible2', 'rr1', 'cbr2', 'cbr3', 'talent1', 'talent2', 'talent3', 'talent4'];
+const FOLLOW_UP_GAPS_MS = FOLLOW_UP_TEMPLATES.map(() => DAILY_GAP_MS);
+/** The same message under another name: whoever had one has had the other. */
+const SAME_AS: Record<string, string[]> = { gtveligible2: ['gtv_e2'], rr1: ['rr2', 'rr3', 'rr4'] };
+/** Bumped when the steps change: people already in the chase are lined up again (messages they had are skipped). */
+const FOLLOW_UP_PLAN = 2;
 /** Templates whose {{2}} is the person's field ("cybersecurity"), not the visa. */
 const FIELD_TEMPLATES = new Set(['talent1', 'talent2', 'talent3', 'talent4']);
 /** A step the team (or anything) already sent them this recently is skipped, not repeated. */
 const ALREADY_SENT_MS = 30 * 86_400_000;
-const FOLLOW_UP_DAILY_CAP = 40;
+// 40 until 23 Dec 2026: 271 people were waiting, so "every day" was impossible.
+const FOLLOW_UP_DAILY_CAP = 150;
+/**
+ * Shailen, 23 Dec 2026: "don't send altogether at one time, send in the next 5 - 7 hours".
+ * One person at a time, about every 2 minutes, instead of everybody who is due at once.
+ */
+const FOLLOW_UP_PACE_MS = 120_000;
+/** The people already waiting on 23 Dec all go that same day: until 9 PM, and past the usual cap. */
+const CATCH_UP = { day: '2026-12-23', cap: 220, untilHour: 21 };
+const followUpCap = (day: string) => (day === CATCH_UP.day ? CATCH_UP.cap : FOLLOW_UP_DAILY_CAP);
+const followUpUntil = (day: string) => (day === CATCH_UP.day ? CATCH_UP.untilHour : 19);
 /** New people added to the chase each day, highly eligible first. */
 const ENROL_PER_DAY = 30;
 /** Only people quiet this long are added, so a live conversation is never interrupted. */
-const ENROL_QUIET_MS = 3 * 86_400_000;
+const ENROL_QUIET_MS = DAILY_GAP_MS;
 export const TALENT_FIELDS_KEY = 'talent_fields';
 /** What a customer says when the call should not be chased any more (Shailen, 4 Dec 2026). */
 export const NO_CHASE_RE = /\b(not interested|no interest|too (high|much|expensive|costly)|very (high|expensive|costly)|(fee|fees|price|cost|charges?) (is|are) (high|too)|expensive|costly|out of (my )?budget|not (in|within) (my )?budget|beyond (my )?budget|over (my )?budget|can'?t afford|cannot afford|unable to afford|not affordable|no budget|not now|maybe later|not looking|drop(ped)? (it|the plan|the idea)|not going ahead|don'?t want to (proceed|go ahead|continue)|no thanks|no thank you|not for me|already (applied|working with|have an? (agent|consultant))|another (consultant|agency))\b/i;
@@ -894,7 +911,7 @@ async function enrolEligible(run: Run): Promise<void> {
     if (st?.status === 'off' || st?.noChase) { chased[c.id] = at; continue; }
     if (saidNo.has(c.id)) { chased[c.id] = at; continue; }
     const lead = leadById.get(c.lead_id as string)!;
-    // Backdated so the first step is due now: they have been quiet three days already.
+    // Backdated so the first step is due now: they have been quiet for a day already.
     idx.followUps[c.id] = { since: new Date(now - FOLLOW_UP_GAPS_MS[0]).toISOString(), step: 0, name: lead.full_name || 'Customer', phone: c.phone_e164, leadId: c.lead_id };
     added++;
   }
@@ -1021,7 +1038,7 @@ async function chaseAfterAiCalls(run: Run): Promise<void> {
 
     const hadOneThisWeek = ((sentRes.data || []) as { template_name: string }[]).length > 0;
     const busyInbox = (autoRes.data || []).length > 0 || heldByEcosystem(eco.get(conv.id), now)
-      || idx.followSent.n >= FOLLOW_UP_DAILY_CAP;
+      || idx.followSent.n >= followUpCap(today);
     const template = hadOneThisWeek || busyInbox ? undefined : AI_CALL_FIRST_TEMPLATES.find((t) => ready.has(t));
     const name = lead.full_name || call.name || 'Customer';
     const why = call.outcome === 'no_conversation' ? 'answered but could not be heard'
@@ -1247,6 +1264,7 @@ const FOLLOW_UP_RECHECK_MS = 3 * 3_600_000;
  */
 export async function pickFollowUps(run: Pick<Run, 'admin' | 'ws' | 'now' | 'idx'>, gap: (step: number) => number): Promise<[string, FollowUpEntry][]> {
   const { admin, ws, now, idx } = run;
+  for (const f of Object.values(idx.followUps)) if (f.plan !== FOLLOW_UP_PLAN) { f.plan = FOLLOW_UP_PLAN; f.step = 0; }
   const dueAll = Object.entries(idx.followUps).filter(([, f]) =>
     now - Math.max(ms(f.since), ms(f.lastAt)) >= gap(f.step) && now - ms(f.checkedAt) >= FOLLOW_UP_RECHECK_MS);
   if (!dueAll.length) return [];
@@ -1263,40 +1281,49 @@ export async function pickFollowUps(run: Pick<Run, 'admin' | 'ws' | 'now' | 'idx
   ]);
   const lastAt = new Map(convs.map((c) => [c.id, ms(c.last_message_at)]));
   const high = new Set(leads.filter((l) => l.eligibility === 'highly_eligible').map((l) => l.id));
+  const started = (f: FollowUpEntry) => (now - ms(f.lastAt) < 5 * 86_400_000 ? 0 : 1);
   const rank = (f: FollowUpEntry) => (f.leadId && high.has(f.leadId) ? 0 : 1);
   return due
     .filter(([id, f]) => now - (lastAt.get(id) ?? 0) >= gap(f.step))               // a live conversation is never interrupted
-    .sort(([, a], [, b]) => rank(a) - rank(b) || ms(b.since) - ms(a.since))
+    // Whoever is in the middle of the chase goes first, so "every day" holds for them; then new people.
+    .sort(([, a], [, b]) => started(a) - started(b) || rank(a) - rank(b) || ms(b.since) - ms(a.since))
     .slice(0, 8);
 }
 
 async function sendFollowUps(run: Run): Promise<void> {
   const { admin, durable, ws, now, idx, ctx, report } = run;
   const hourIst = istHour(now);
-  if (hourIst < 10 || hourIst >= 19) return;
   const today = istDay(now);
+  if (hourIst < 10 || hourIst >= followUpUntil(today)) return;
   if (idx.followSent?.day !== today) idx.followSent = { day: today, n: 0 };
-  if (idx.followSent.n >= FOLLOW_UP_DAILY_CAP) return;
+  if (idx.followSent.n >= followUpCap(today)) return;
+  if (now < ms(idx.followSent.nextAt)) return;                                     // spread over the day, never a burst
   const chased = (idx.chased ??= {});
   const gap = (step: number) => FOLLOW_UP_GAPS_MS[Math.min(step, FOLLOW_UP_GAPS_MS.length - 1)];
   const due = await pickFollowUps(run, gap);
   if (!due.length) return;
   const ids = due.map(([id]) => id);
   const oldestSince = new Date(Math.min(...due.map(([, f]) => ms(f.since)))).toISOString();
-  const [convRes, eco, autoRes, tplRes, sentRes, saidRes, fieldsRes] = await Promise.all([
+  const [convRes, eco, autoRes, tplRes, sentRes, saidRes, fieldsRes, docRes] = await Promise.all([
     admin.from('relay_conversations').select('id, lead_id, phone_e164, last_inbound_at, last_message_at, last_direction').in('id', ids),
     ecosystemStatesByConv(admin, ids, now),
-    admin.from('relay_messages').select('conversation_id').in('conversation_id', ids).eq('direction', 'out').is('sent_by', null)
+    admin.from('relay_messages').select('conversation_id, body').in('conversation_id', ids).eq('direction', 'out').is('sent_by', null)
       .neq('status', 'failed').gte('created_at', new Date(now - CROSS_ENGINE_GAP_MS).toISOString()).limit(200),
     admin.from('relay_templates').select('name').eq('workspace_id', ws).in('name', FOLLOW_UP_TEMPLATES),
     admin.from('relay_messages').select('conversation_id, template_name').in('conversation_id', ids).eq('direction', 'out')
-      .in('template_name', FOLLOW_UP_TEMPLATES).neq('status', 'failed').gte('created_at', new Date(now - ALREADY_SENT_MS).toISOString()).limit(500),
+      .in('template_name', [...FOLLOW_UP_TEMPLATES, ...Object.values(SAME_AS).flat()]).neq('status', 'failed').gte('created_at', new Date(now - ALREADY_SENT_MS).toISOString()).limit(500),
     admin.from('relay_messages').select('conversation_id, body').in('conversation_id', ids).eq('direction', 'in')
       .gte('created_at', oldestSince).not('body', 'is', null).limit(1000),
     admin.from('relay_settings').select('value').eq('workspace_id', ws).eq('key', TALENT_FIELDS_KEY).maybeSingle(),
+    // A CV or a LinkedIn link in the chat: they are not asked for it again.
+    admin.from('relay_messages').select('conversation_id').in('conversation_id', ids).eq('direction', 'in')
+      .or('media_type.eq.document,body.ilike.%linkedin.com/%').limit(1000),
   ]);
+  if (docRes.error || sentRes.error) return;                                       // cannot tell what they had: ask nobody twice
+  const sentProfile = new Set(((docRes.data || []) as { conversation_id: string }[]).map((m) => m.conversation_id));
   const convById = new Map(((convRes.data || []) as ConvRow[]).map((c) => [c.id, c]));
-  const recentlyAutomated = new Set(((autoRes.data || []) as { conversation_id: string }[]).map((m) => m.conversation_id));
+  // The WhatsApp Channel invite is not a follow-up, so it does not cost them a day of the chase.
+  const recentlyAutomated = new Set(((autoRes.data || []) as { conversation_id: string; body: string | null }[]).filter((m) => !/official WhatsApp Channel/i.test(m.body || '')).map((m) => m.conversation_id));
   const ready = new Set(((tplRes.data || []) as { name: string }[]).map((t) => t.name));
   const alreadySent = new Set(((sentRes.data || []) as { conversation_id: string; template_name: string }[]).map((m) => `${m.conversation_id}|${m.template_name}`));
   const said = (saidRes.data || []) as { conversation_id: string; body: string }[];
@@ -1307,7 +1334,7 @@ async function sendFollowUps(run: Run): Promise<void> {
   } catch { fields = {}; }
 
   for (const [id, f] of due) {
-    if (!ctx.hasTime() || idx.followSent.n >= FOLLOW_UP_DAILY_CAP) return;
+    if (!ctx.hasTime()) return;
     const at = new Date(now).toISOString();
     const conv = convById.get(id);
     const end = async (why: string, noChase = false) => {
@@ -1321,18 +1348,20 @@ async function sendFollowUps(run: Run): Promise<void> {
     if (!conv) { delete idx.followUps[id]; continue; }
     f.checkedAt = at;                                                              // cannot go now: the others get their turn first
 
-    // Steps they already got (from the team or earlier) are not repeated.
-    while (f.step < FOLLOW_UP_TEMPLATES.length && alreadySent.has(`${id}|${FOLLOW_UP_TEMPLATES[f.step]}`)) f.step += 1;
-    if (f.step >= FOLLOW_UP_TEMPLATES.length) { await end('The call-booking follow-ups are finished.'); continue; }
-    const template = FOLLOW_UP_TEMPLATES[f.step];
-
     const [state, leadRes, suppRes, meetings] = await Promise.all([
       loadState(admin, ws, id),
-      conv.lead_id ? admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source, retired_at, industry, tags, created_by').eq('id', conv.lead_id).maybeSingle() : Promise.resolve({ data: null }),
+      conv.lead_id ? admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source, retired_at, industry, tags, created_by, profile_received, cv_path').eq('id', conv.lead_id).maybeSingle() : Promise.resolve({ data: null }),
       admin.from('relay_suppressions').select('id').eq('workspace_id', ws).eq('phone_e164', conv.phone_e164).limit(1),
       meetingsFor(admin, ws, { leadId: conv.lead_id, phoneE164: conv.phone_e164, email: null }),
     ]);
-    const lead = leadRes.data as (LeadFacts & { retired_at?: string | null; industry?: string | null }) | null;
+    const lead = leadRes.data as (LeadFacts & { retired_at?: string | null; industry?: string | null; created_by?: string | null; profile_received?: boolean | null; cv_path?: string | null }) | null;
+    // Steps they already got (from the team or earlier) are not repeated, and nobody whose CV or
+    // LinkedIn we have, or whom the team added by hand, is asked for one.
+    const noAsk = !lead || isManualLead(lead) || !!lead.profile_received || !!lead.cv_path || sentProfile.has(id);
+    const had = (t: string) => [t, ...(SAME_AS[t] || [])].some((x) => alreadySent.has(`${id}|${x}`));
+    while (f.step < FOLLOW_UP_TEMPLATES.length && (had(FOLLOW_UP_TEMPLATES[f.step]) || (noAsk && asksForCv(FOLLOW_UP_TEMPLATES[f.step])))) f.step += 1;
+    if (f.step >= FOLLOW_UP_TEMPLATES.length) { await end('The call-booking follow-ups are finished.'); continue; }
+    const template = FOLLOW_UP_TEMPLATES[f.step];
     if (state.noChase) { await end(`They said no to the call: ${state.noChase.why}`); continue; }
     if (state.status === 'off') { await end('A teammate switched the assistant off in this chat.'); continue; }
     if (state.status !== 'active' || state.plan) continue;                         // a human has it, or a reply is mid-flight
@@ -1364,7 +1393,7 @@ async function sendFollowUps(run: Run): Promise<void> {
       const rows = (tail || []) as { id: string; direction: string; body: string | null; template_values: { ai?: boolean } | null; created_at: string }[];
       const at0 = rows.findIndex((m) => m.direction === 'in');
       const theirs = rows[at0];
-      if (theirs && CLOCK_RE.test(theirs.body || '') && !/filled (in|out) your form/i.test(theirs.body || '') && !rows.slice(0, at0).some((m) => m.template_values?.ai === true)) {
+      if (theirs && givesClockTime(theirs.body) && !/filled (in|out) your form/i.test(theirs.body || '') && !rows.slice(0, at0).some((m) => m.template_values?.ai === true)) {
         if (state.timeAlerted !== theirs.id) {
           state.timeAlerted = theirs.id;
           await alertTeam(run, conv, state, f.name, `${f.name} gave a time for the call ("${(theirs.body || '').slice(0, 60)}") and nothing is booked. Please book it.`, 'The follow-up message was held back.');
@@ -1381,7 +1410,10 @@ async function sendFollowUps(run: Run): Promise<void> {
       lead: { full_name: lead?.full_name ?? null, visa_type: lead?.visa_type ?? null },
       values: FIELD_TEMPLATES.has(template) ? [firstNameOf(lead?.full_name), field] : undefined,
     }, ctx);
-    if (r.timedOut) continue;
+    // One message a run, sent or refused. The next slot counts from this one's slot (not from
+    // this run), so a run each minute still keeps the pace; time missed is never made up in a burst.
+    idx.followSent.nextAt = new Date(Math.max(ms(idx.followSent.nextAt) + FOLLOW_UP_PACE_MS, now + 45_000)).toISOString();
+    if (r.timedOut) return;
     if (r.ok) {
       f.step += 1; f.lastAt = at; f.fails = 0;
       idx.followSent.n += 1;
@@ -1393,5 +1425,6 @@ async function sendFollowUps(run: Run): Promise<void> {
       f.fails = (f.fails || 0) + 1; f.lastAt = at;
       if (f.fails >= 2) await end(`The follow-up could not be sent (${r.error || 'unknown'}).`);
     }
+    return;
   }
 }

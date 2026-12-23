@@ -85,7 +85,9 @@ export const freshState = (): AiState => ({ status: 'active', log: [] });
 export interface HoldEntry { at: string; reason: string; name: string; phone: string }
 export interface FollowUpEntry {
   /** When this person was last looked at and could not be sent to yet; others go first for a while. */
-  checkedAt?: string; since: string; step: number; lastAt?: string; fails?: number; name: string; phone: string; leadId: string | null }
+  checkedAt?: string; since: string; step: number;
+  /** Which version of the steps `step` counts in (engine.ts FOLLOW_UP_PLAN). */
+  plan?: number; lastAt?: string; fails?: number; name: string; phone: string; leadId: string | null }
 export interface ActivityEntry { at: string; conversationId: string; name: string; kind: string; note: string }
 export interface AiIndex {
   holds: Record<string, HoldEntry>;
@@ -98,7 +100,7 @@ export interface AiIndex {
   /** The IST day the daily enrolment of eligible people last ran. */
   enrolledOn?: string;
   /** Call-booking follow-ups sent on one IST day, for the daily cap. */
-  followSent?: { day: string; n: number };
+  followSent?: { day: string; n: number; /** Not before this: the messages are spread out. */ nextAt?: string };
   /** The Qualifier's list for one IST day (the 3 quick questions to people with no CV) and how many went. */
   qualify?: { day: string; queue: { leadId: string; conv: string; phone: string; name: string }[]; sent: number; built: number };
   /** AI phone calls already followed up on WhatsApp: ai_calls id → when. */

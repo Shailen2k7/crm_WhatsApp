@@ -171,7 +171,7 @@ export async function buildBoard(admin: SupabaseClient, ws: string, now: number)
     : e.decided ? `${e.decided.shadow ? 'would ' : ''}${e.decided.decision === 'keep' ? 'keep' : e.decided.decision === 'cancel' ? 'cancel' : 'ask you'}: ${e.decided.reason}`
     : e.reminded || e.shadowRemind ? `${e.shadowRemind && !e.reminded ? 'would remind' : 'reminded'}, waiting for LinkedIn`
     : e.asked || e.shadowAsk ? `${e.shadowAsk && !e.asked ? 'would ask' : 'asked'} for LinkedIn, waiting`
-    : e.note || 'profile on file, checks 3 hours before';
+    : e.note || 'profile on file, checks 2 hours before';
   const up = (upcoming.data || []) as { id: string; lead_id: string | null; client_name: string | null; starts_at: string }[];
 
   const cards: Record<AgentId, { on: boolean; now: string; stat: string; done: Line[]; next: Line[]; note?: string }> = {
@@ -221,10 +221,10 @@ export async function buildBoard(admin: SupabaseClient, ws: string, now: number)
     },
     emily: {
       on: !!rules.get(RULE.nurture)?.enabled,
-      now: rules.get(RULE.nurture)?.enabled ? (agents.nurture?.day === istDay(now) ? `${agents.nurture.queue.length} still to send today` : 'Makes today\'s list from 10am') : 'Off',
+      now: rules.get(RULE.nurture)?.enabled ? (agents.nurture?.day === istDay(now) ? `${agents.nurture.queue.length + (agents.wake?.day === istDay(now) ? Math.min(agents.wake.queue.length, 50 - agents.wake.sent) : 0)} still to send today` : 'Makes today\'s list from 10am') : 'Off',
       stat: `${emilyToday} sent today`,
       done: done('Emily'),
-      next: (agents.nurture?.day === istDay(now) ? agents.nurture.queue : []).slice(0, 6).map((q) => ({ at: '', text: `${first(q.name)} — ${q.template}: ${short(q.reason, 70)}`, leadId: q.leadId })),
+      next: [...(agents.wake?.day === istDay(now) ? agents.wake.queue.slice(0, 4) : []), ...(agents.nurture?.day === istDay(now) ? agents.nurture.queue : [])].slice(0, 6).map((q) => ({ at: '', text: `${first(q.name)} — ${q.template}: ${short(q.reason, 70)}`, leadId: q.leadId })),
     },
     arthur: {
       on: true,

@@ -8,6 +8,9 @@
 // "still holding your case", …). It stops for good after 8 messages, and at
 // once for a reply, STOP, "not interested", a call, or a won/junk/lost stage.
 //
+// Between these, a short personal wake-up once a month: lib/agents/wakeup.ts (23 Dec 2026).
+// Hot leads are included since 23 Dec 2026: their old nurture is off, so nobody wrote to them.
+//
 // It takes over the job of the old Hot & Spotlight nurture and the Cold chase
 // (both switched off) — never switch those on together with this.
 //
@@ -19,6 +22,7 @@ import {
   RULE, DAY, ms, short, ago, istDay, istHour, blockedReason, claimAndSend, askClaude, log, sentToday,
   type Admin, type AgentsStore, type AgentRule, type NurtureItem,
 } from './common';
+import { firstReachable, WAKE_KEY } from './wakeup';
 import type { RunContext } from '@/lib/automation/run-context';
 
 // cc4, cc5, cc6, hs7 and hs8 are left out: 0–2% replies over hundreds of sends (Coach, 16 Dec 2026).
@@ -90,7 +94,7 @@ async function buildQueue(admin: Admin, ws: string, now: number, store: AgentsSt
     const { data, error } = await admin.from('leads')
       .select('id, full_name, eligibility, stage, visa_type, tags, created_at, source')
       .eq('workspace_id', ws).eq('is_sample', false).is('retired_at', null)
-      .in('eligibility', ['eligible', 'highly_eligible']).in('stage', ['cold', 'not_responding'])
+      .in('eligibility', ['eligible', 'highly_eligible']).in('stage', ['cold', 'not_responding', 'hot'])
       .gte('created_at', new Date(now - LEAD_MAX_AGE).toISOString()).range(from, from + 999);
     if (error) throw new Error(`nurture leads: ${error.message}`);
     leads.push(...((data || []) as Lead[]));
@@ -114,14 +118,15 @@ async function buildQueue(admin: Admin, ws: string, now: number, store: AgentsSt
   const quietIds = quiet.map((l) => l.id);
   const agentRows: { lead_id: string; sent_at: string }[] = [];
   await Promise.all(Array.from({ length: Math.ceil(quietIds.length / 150) }, (_, i) => quietIds.slice(i * 150, i * 150 + 150)).map(async (c) => {
-    const { data } = await admin.from('relay_automation_sent').select('lead_id, sent_at').eq('workspace_id', ws).like('automation_key', `${RULE.nurture}:%`).eq('ok', true).in('lead_id', c);
+    const { data } = await admin.from('relay_automation_sent').select('lead_id, sent_at').eq('workspace_id', ws).like('automation_key', `${RULE.nurture}:%`).not('automation_key', 'like', `${WAKE_KEY}%`).eq('ok', true).in('lead_id', c);
     agentRows.push(...((data || []) as { lead_id: string; sent_at: string }[]));
   }));
   const touches = new Map<string, number>();
   for (const r of agentRows) touches.set(r.lead_id, (touches.get(r.lead_id) || 0) + 1);
-  const due = quiet.filter((l) => (touches.get(l.id) || 0) < MAX_TOUCHES)
-    .sort((a, b) => (a.eligibility === 'highly_eligible' ? 0 : 1) - (b.eligibility === 'highly_eligible' ? 0 : 1) || ms(b.created_at) - ms(a.created_at))
-    .slice(0, want);
+  const ranked = quiet.filter((l) => (touches.get(l.id) || 0) < MAX_TOUCHES)
+    .sort((a, b) => (a.eligibility === 'highly_eligible' ? 0 : 1) - (b.eligibility === 'highly_eligible' ? 0 : 1) || ms(b.created_at) - ms(a.created_at));
+  // Only people who can be sent to today, so nobody Meta is holding (or who said no) takes a place on the list.
+  const due = await firstReachable(admin, ws, ranked, (l) => convByLead.get(l.id)!, want, now);
   if (!due.length) return [];
 
   // The chats of the due people: last messages and every pool template they ever got.

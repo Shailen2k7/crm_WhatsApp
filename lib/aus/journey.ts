@@ -4,7 +4,11 @@
 // Starts from James's tag on the CRM lead (lib/aus/james.ts):
 //   aus_189190 / aus_190 → auseligible189190 (189 brochure; 190-only leads get the 190 brochure),
 //   aus_858              → auseligible858 (with the NIV brochure PDF),
-//   then cbr1aus, cbr2aus, cbr3aus after 2, 3 and 4 quiet days, until they book.
+//   then one message a day until they book (Shailen, 23 Dec 2026): cbr1aus,
+//   gtveligible2 (the meeting link; its text names no visa), a2 (CV or LinkedIn,
+//   only if we have neither), cbr2aus, cbr3aus.
+//   While their 24-hour chat is open: quiet for 3 hours after our reply →
+//   they are asked for a time in the chat, with the meeting link (lib/aus/nudge.ts, 23 Dec 2026).
 //   Still silent 3 days after cbr3aus, on an Indian mobile → Riya calls them
 //   with her Australia script (only while her hand-overs are on).
 //   aus_gap, or a finished chase with no call → ausn1, ausn2, ausn3, one every
@@ -24,6 +28,9 @@ import {
 } from '@/lib/agents/common';
 import { agentNote } from '@/lib/team/notes';
 import { handToRiya, riyaAuto, type RiyaAsk } from '@/lib/team/riya';
+import { loadConfig } from '@/lib/ai/store';
+import { isManualLead } from '@/lib/manual-leads';
+import { NUDGE_KEYS, NUDGE_QUIET_MS, NUDGE_WINDOW_MS, nudgeBlocked, nudgeText, sendNudge, type ThreadRow } from './nudge';
 import { AUS_FIT_TAGS, AUS_ROUTE_TAGS, AUS_ROUTE_LABEL, type AusRoute } from './facts';
 
 const FIRST: Record<string, string> = { aus_189190: 'auseligible189190', aus_190: 'auseligible189190', aus_858: 'auseligible858' };
@@ -31,8 +38,12 @@ const FIRST: Record<string, string> = { aus_189190: 'auseligible189190', aus_190
 // default (template-headers/auseligible189190); a 190-only lead gets the 190
 // brochure instead. The brochure email sends 189 + 190 to a 189/190 fit.
 const FIRST_HEADER: Record<string, string> = { aus_190: 'template-headers/auseligible189190-190/Migrizo-Australia-Subclass-190-2-Page-Brochure.pdf' };
-const CHASE_REST = ['cbr1aus', 'cbr2aus', 'cbr3aus'];
-const CHASE_GAPS = [10 * 60_000, 2 * DAY, 3 * DAY, 4 * DAY];   // before step 0 (after James's verdict), 1, 2, 3
+const CHASE_REST = ['cbr1aus', 'gtveligible2', 'a2', 'cbr2aus', 'cbr3aus'];
+/** Skipped when they had it already; the others mark how far the chase has come. */
+const EXTRA = new Set(['gtveligible2', 'a2']);
+const FIRST_GAP = 10 * 60_000;                                   // after James's verdict
+const DAILY_GAP = 22 * 3_600_000;                                // then one a day, inside the same working hours
+const BOOK_LINK = (process.env.CRM_BASE_URL || 'https://crm.migrizo.com').replace(/\/$/, '') + '/book/';
 const FIRST_MAX_AGE = 14 * DAY;                                  // "assessed as eligible" only while it is fresh
 export const AUS_NURTURE = ['ausn1', 'ausn2', 'ausn3'];
 const NURTURE_EVERY = 14 * DAY;
@@ -49,7 +60,7 @@ export interface AusStore {
   run?: { at: string; live: boolean; fit: number; gap: number; booked: number; chasing: number; nurturing: number; due: number; sent: number; skipped: string[] };
 }
 
-type Lead = { id: string; full_name: string | null; stage: string | null; retired_at: string | null; tags: string[] | null; phone: string | null };
+type Lead = { id: string; full_name: string | null; stage: string | null; retired_at: string | null; tags: string[] | null; phone: string | null; created_by: string | null; profile_received: boolean | null; cv_path: string | null };
 type Conv = { id: string; lead_id: string; phone_e164: string; last_message_at: string | null; last_inbound_at: string | null };
 interface Job { lead: Lead; conv: Conv; template: string; kind: 'chase' | 'nurture'; why: string; order: number }
 
@@ -67,7 +78,7 @@ export async function runAustralia(o: {
   // 1. Everyone James has assessed as fit or "not yet".
   const leads: Lead[] = [];
   for (let from = 0; from < 3000; from += 1000) {
-    const { data, error } = await admin.from('leads').select('id, full_name, stage, retired_at, tags, phone')
+    const { data, error } = await admin.from('leads').select('id, full_name, stage, retired_at, tags, phone, created_by, profile_received, cv_path')
       .eq('workspace_id', ws).is('retired_at', null).overlaps('tags', [...AUS_FIT_TAGS, AUS_ROUTE_TAGS.gap]).range(from, from + 999);
     if (error) throw new Error(`australia leads: ${error.message}`);
     leads.push(...((data || []) as Lead[]));
@@ -98,6 +109,14 @@ export async function runAustralia(o: {
       .eq('direction', 'out').in('template_name', AUS_TEMPLATES).neq('status', 'failed').limit(2000);
     manual.push(...((data || []) as typeof manual));
   }));
+  // A CV or a LinkedIn link in the chat: they are not asked for it again.
+  const sentProfile = new Set<string>();
+  await Promise.all(chunks(convIds, 150).map(async (c) => {
+    const { data, error } = await admin.from('relay_messages').select('conversation_id').in('conversation_id', c).eq('direction', 'in')
+      .or('media_type.eq.document,body.ilike.%linkedin.com/%').limit(2000);
+    if (error) throw new Error(`australia profiles: ${error.message}`);
+    for (const m of (data || []) as { conversation_id: string }[]) sentProfile.add(m.conversation_id);
+  }));
   const states = await loadStates(admin, ws, convIds);
   const { data: tplRows } = await admin.from('relay_templates').select('name').eq('workspace_id', ws).in('name', AUS_TEMPLATES);
   const ready = new Set(((tplRows || []) as { name: string }[]).map((t) => t.name));
@@ -105,6 +124,7 @@ export async function runAustralia(o: {
   // 2. One next step per person.
   const jobs: Job[] = [];
   const asks: RiyaAsk[] = [];
+  const nudges: { lead: Lead; conv: Conv; key: string; askProfile: boolean }[] = [];
   for (const l of open) {
     const conv = convByLead.get(l.id);
     if (!conv) continue;
@@ -122,20 +142,31 @@ export async function runAustralia(o: {
     const routeAt = ms(state?.ausRouteAt) || ms(conv.last_inbound_at);
     const name = l.full_name || 'there';
 
+    const askProfile = !isManualLead(l) && !l.profile_received && !l.cv_path && !sentProfile.has(conv.id);
+    if (fit) {
+      const heard = now - ms(conv.last_inbound_at);
+      const offered = sent.filter((s) => s.lead_id === l.id && NUDGE_KEYS.some((k) => s.automation_key === key(k)));
+      const next = NUDGE_KEYS.find((k) => !offered.some((s) => s.automation_key === key(k)));
+      if (next && heard >= NUDGE_QUIET_MS && heard <= NUDGE_WINDOW_MS && !offered.some((s) => ms(s.sent_at) > ms(conv.last_inbound_at))) nudges.push({ lead: l, conv, key: key(next), askProfile });
+    }
+
     let chaseDone = !fit;
     let lastChase = 0;
     if (fit) {
       const seq = [FIRST[tag], ...CHASE_REST];
-      const i = seq.findIndex((t) => !had.has(t));
+      // The team may have sent a later step by hand: carry on after it, never back to "you are eligible".
+      const reached = seq.reduce((n, t, k) => (had.has(t) && !EXTRA.has(t) ? k : n), -1);
+      const i = seq.findIndex((t, k) => k > reached && !had.has(t) && !tried.has(t) && (t !== 'a2' || askProfile));
+      // A step WhatsApp refused is not repeated; the next one goes a day later.
+      const lastTry = Math.max(0, ...sent.filter((s) => s.lead_id === l.id && seq.some((t) => s.automation_key === key(t))).map((s) => ms(s.sent_at)));
       lastChase = Math.max(0, ...seq.map((t) => had.get(t) || 0));
       if (i === -1) chaseDone = true;
-      else if (tried.has(seq[i])) continue;                                    // tried and failed: leave it to the team
       else {
         summary.chasing++;
         if (i === 0 && now - routeAt > FIRST_MAX_AGE) { chaseDone = true; }
         else {
-          const since = i === 0 ? routeAt : lastChase;
-          if (quiet(since) >= CHASE_GAPS[i]) jobs.push({ lead: l, conv, template: seq[i], kind: 'chase', order: i, why: i === 0 ? `${AUS_ROUTE_LABEL[routeOf(tag)]}: the eligible message with the brochure` : `call-booking follow-up ${i} of 3, quiet since the last one` });
+          const since = i === 0 ? routeAt : Math.max(lastChase, lastTry);
+          if (quiet(since) >= (i === 0 ? FIRST_GAP : DAILY_GAP)) jobs.push({ lead: l, conv, template: seq[i], kind: 'chase', order: i, why: i === 0 ? `${AUS_ROUTE_LABEL[routeOf(tag)]}: the eligible message with the brochure` : seq[i] === 'gtveligible2' ? 'the meeting link, no call booked yet' : seq[i] === 'a2' ? 'no CV or LinkedIn yet' : 'daily follow-up, no call booked yet' });
           continue;
         }
       }
@@ -177,7 +208,31 @@ export async function runAustralia(o: {
   const hours = istHour(now) >= 10 && istHour(now) < 19;
   let left = live ? Math.max(0, (rule?.cap ?? 30) - await sentToday(admin, ws, RULE.australia, now)) : 0;
   let n = 0;
+  // 4a. Their time, or the meeting link, in the open chat. Before the templates: a person in an open chat is the likeliest to book.
+  const nudged = new Set<string>();
+  if (live && hours && left > 0 && nudges.length && ctx.hasTime()) {
+    const cfg = await loadConfig(admin, ws);
+    for (const x of nudges) {
+      if (n >= PER_RUN || left <= 0 || !ctx.hasTime()) break;
+      const name = x.lead.full_name || 'there';
+      const { data: rows, error } = await admin.from('relay_messages').select('direction, body, created_at, status').eq('conversation_id', x.conv.id)
+        .eq('is_internal', false).order('created_at', { ascending: false }).limit(20);
+      if (error || nudgeBlocked((rows || []) as ThreadRow[], now)) continue;
+      const person = { leadId: x.lead.id, conv: x.conv.id, phone: x.conv.phone_e164, name };
+      const why = await blockedReason(admin, ws, person, now, { followUps, auto: 'ignore' });
+      if (why) { summary.skipped.push(`${first(name)}: ${why}`); continue; }
+      const text = nudgeText(x.lead.full_name, `${BOOK_LINK}${cfg.bookingSlug}`, x.askProfile);
+      const r = await sendNudge(admin, durable, ctx, { ws, leadId: x.lead.id, conv: x.conv.id, phone: x.conv.phone_e164, key: x.key, text });
+      n++;
+      if (r.sent) {
+        summary.sent++; left--; nudged.add(x.lead.id);
+        st.log.push({ at, name, leadId: x.lead.id, conv: x.conv.id, text: `Asked ${first(name)} for a call time in the chat, with the meeting link: quiet since our last reply.` });
+        await agentNote(durable, ws, x.lead.id, 'Lucy', `Asked for a call time on WhatsApp, with the meeting link${x.askProfile ? ', and for a CV or LinkedIn' : ''}.`, now);
+      } else if (r.error) summary.skipped.push(`${first(name)} call time: ${r.error}`);
+    }
+  }
   for (const j of jobs) {
+    if (nudged.has(j.lead.id)) continue;
     if (n >= PER_RUN || !ctx.hasTime()) break;
     const name = j.lead.full_name || 'there';
     const what = `${j.template} to ${first(name)} (${j.why})`;
@@ -189,7 +244,7 @@ export async function runAustralia(o: {
     }
     if (!hours || left <= 0) break;
     const person = { leadId: j.lead.id, conv: j.conv.id, phone: j.conv.phone_e164, name };
-    const why = await blockedReason(admin, ws, person, now, { followUps });
+    const why = await blockedReason(admin, ws, person, now, { followUps, auto: 'ignoreInvite' });
     if (why) { summary.skipped.push(`${first(name)}: ${why}`); continue; }
     const routeTag = (j.lead.tags || []).find((t) => FIRST[t]) || '';
     const headerPath = j.template === FIRST[routeTag] ? FIRST_HEADER[routeTag] : undefined;

@@ -142,6 +142,20 @@ export async function rescheduleMeeting(args: { token: string; slot: string; sig
   }
 }
 
+/** Charlotte's cancel, through the CRM, so the customer is emailed as well. False = not cancelled there. */
+export async function cancelMeetingSigned(args: { token: string; reason: string; signal?: AbortSignal }): Promise<boolean> {
+  try {
+    const res = await fetch(`${CRM_BASE}/api/booking/manage`, {
+      method: 'POST', cache: 'no-store',
+      headers: { 'Content-Type': 'application/json', 'x-migrizo-assistant': sign(['cancel', args.token]) },
+      signal: args.signal ?? AbortSignal.timeout(9_000),
+      body: JSON.stringify({ token: args.token, action: 'cancel', reason: args.reason }),
+    });
+    const j = (await res.json().catch(() => null)) as { ok?: boolean } | null;
+    return res.ok && !!j?.ok;
+  } catch { return false; }
+}
+
 export interface MeetingLite {
   id: string; starts_at: string; status: string; created_at: string; meet_link: string | null; manage_token: string | null;
 }
