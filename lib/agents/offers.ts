@@ -1,13 +1,13 @@
 // =============================================================================
 // EMILY'S OFFERS (Shailen, 23 Dec 2026). About 50 messages a day in all, one every ten minutes.
 // -----------------------------------------------------------------------------
-//   1. £1,000 off (discount1000_6b), until 31 December 2026:
+//   1. £1,000 off (discount1000_new, the short one), until 31 December 2026:
 //        · people whose £1,000 message was refused by Meta: again, once Meta's pause is over
 //        · eligible Hot and Spotlight leads whose chases have ended and who never had it
 //        · eligible Not responding leads who never had it
 //   2. 50-50 payment (half before endorsement, half after): every eligible Cold lead who never
-//      had an offer or a call. discount5050_ag when their profile was really checked ("your
-//      profile showed strong potential"), discount5050_new when only the ad form says so.
+//      had an offer or a call. discount5050_new, the short one, for everybody.
+//      The long messages (discount1000_6b, discount5050_ag) are never sent any more (Shailen, 24 Dec 2026).
 //   3. Australia 189/190 (aus_open1): only the people whose CV was read one by one and who
 //      qualify. Their lead ids are in relay_settings "aus_outreach". When they answer, the
 //      chat is an Australia chat (isAustraliaChat, lib/ai/brain.ts) and James assesses them.
@@ -24,10 +24,11 @@ import { chunks, firstReachable } from './wakeup';
 export const OFFER_CAP = 50;
 export const AUS_OUTREACH_KEY = 'aus_outreach';
 export const AUS_OPEN_TEMPLATE = 'aus_open1';
-const POUND = 'discount1000_6b';
-const HALF_CHECKED = 'discount5050_ag';
-const HALF_FORM = 'discount5050_new';
-const TEMPLATES = [POUND, HALF_CHECKED, HALF_FORM, AUS_OPEN_TEMPLATE];
+const POUND = 'discount1000_new';
+const HALF = 'discount5050_new';
+const TEMPLATES = [POUND, HALF, AUS_OPEN_TEMPLATE];
+/** Any £1,000 message, the old long ones too: who was refused it before. */
+const isPound = (template: string) => template.startsWith('discount1000');
 /** The last day the £1,000 offer is sent. */
 const POUND_LAST_DAY = '2026-12-31';
 const AUS_PER_DAY = 10;
@@ -120,7 +121,7 @@ export async function offerPools(admin: Admin, ws: string, now: number, followUp
     if (reached.length) continue;                                                      // one offer per person, ever
     if (quiet < QUIET_MS || followUps[c.id]) { wait('on a chase or messaged in the last 3 days'); continue; }
     const he = l.eligibility === 'highly_eligible' ? 0 : 1;
-    const again = failed.some((g) => g.template_name === POUND);
+    const again = failed.some((g) => isPound(g.template_name));
     const hot = l.stage === 'hot';
     if (again || hot || l.stage === 'not_responding') {
       if (poundOn) {
@@ -132,9 +133,8 @@ export async function offerPools(admin: Admin, ws: string, now: number, followUp
     }
     if (mine.some((m) => m.status === 'completed')) continue;                          // the 50-50 offer is for people who never had a call
     const checked = ['ai', 'manual'].includes(l.eligibility_source || '');
-    const template = checked ? HALF_CHECKED : HALF_FORM;
-    if (!ready.has(template)) { wait(`50-50: ${template} is not approved yet`); continue; }
-    half.push(item('half', template, `cold and ${he ? 'eligible' : 'highly eligible'}, never had an offer`, [checked ? 0 : 1, he, c.last_inbound_at ? 0 : 1]));
+    if (!ready.has(HALF)) { wait(`50-50: ${HALF} is not approved yet`); continue; }
+    half.push(item('half', HALF, `cold and ${he ? 'eligible' : 'highly eligible'}, never had an offer`, [checked ? 0 : 1, he, c.last_inbound_at ? 0 : 1]));
   }
   const order = (xs: (OfferItem & { rank: number[] })[]): OfferItem[] => xs
     .sort((a, b) => { for (let i = 0; i < a.rank.length; i++) if (a.rank[i] !== b.rank[i]) return a.rank[i] - b.rank[i]; return 0; })
@@ -178,7 +178,7 @@ export async function runOffers(opts: {
   if (!o || o.sent >= OFFER_CAP || (o.nextAt && now < ms(o.nextAt))) return out;
   for (let tries = 0; o.queue.length && tries < 5 && ctx.hasTime(); tries++) {
     const item = o.queue.shift() as OfferItem;
-    if (item.template === POUND && istDay(now) > POUND_LAST_DAY) continue;
+    if (isPound(item.template) && istDay(now) > POUND_LAST_DAY) continue;
     const [why, { data: conv, error }, { data: upcoming, error: e2 }, { data: had, error: e3 }] = await Promise.all([
       blockedReason(admin, ws, item, now, { followUps, allowJunk: item.kind === 'australia' }),
       admin.from('relay_conversations').select('last_message_at').eq('id', item.conv).maybeSingle(),
