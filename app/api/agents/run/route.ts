@@ -26,12 +26,13 @@ function secretMatches(presented: string, expected: string): boolean {
 export async function POST(req: NextRequest) {
   const auth = req.headers.get('authorization') || '';
   const presented = auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : req.headers.get('x-cron-secret');
-  let only: 'coach' | 'nurture_build' | 'oliver' | undefined;
+  let only: 'coach' | 'nurture_build' | 'oliver' | 'offers' | undefined;
   if (presented) {
     const expected = process.env.CRON_SECRET || '';
     if (!expected) return NextResponse.json({ ok: false, error: 'CRON_SECRET is not set on the server.' }, { status: 500 });
     if (!secretMatches(presented, expected)) return NextResponse.json({ ok: false, error: 'Invalid cron secret.' }, { status: 401 });
-    if (req.nextUrl.searchParams.get('only') === 'oliver') only = 'oliver';
+    const own = req.nextUrl.searchParams.get('only');
+    if (own === 'oliver' || own === 'offers') only = own;
   } else {
     const who = await aiCaller();
     if ('error' in who) return who.error;

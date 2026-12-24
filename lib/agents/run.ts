@@ -1,7 +1,7 @@
 // =============================================================================
 // THE AGENTS RUN — every 5 minutes (netlify/functions/agents.mts).
 // Coach (once a day, after 8pm IST, alone in its run) · otherwise the
-// Call screener (Charlotte), the Show-up & After-call agent, Riya's hand-overs, then the Nurture agent. Oliver's steps go in his own run (only: 'oliver'). Each only sends when its
+// Call screener (Charlotte), the Show-up & After-call agent, Riya's hand-overs, then the Nurture agent. Oliver's steps and Emily's offers go in runs of their own (only: 'oliver' / 'offers'). Each only sends when its
 // switch (relay_automations agent_noshow / agent_aftercall / agent_nurture) is ON.
 // =============================================================================
 import type { RunContext } from '@/lib/automation/run-context';
@@ -10,14 +10,14 @@ import { loadAgents, saveAgents, loadRules, RULE, istDay, istHour, type Admin } 
 import { runShowup } from './showup';
 import { runNurture } from './nurture';
 import { runWakeUp, wakeDue } from './wakeup';
-import { runOffers, offersDue } from './offers';
+import { runOffers } from './offers';
 import { runScreener } from './screener';
 import { coachDue, runCoach } from './coach';
 import { handToRiya, riyaAuto, type RiyaAsk } from '@/lib/team/riya';
 import { runAustralia } from '@/lib/aus/journey';
 import { runOliver } from '@/lib/planner/act';
 
-export async function runAgents(opts: { admin: Admin; durable: Admin; ctx: RunContext; only?: 'coach' | 'nurture_build' | 'oliver' }) {
+export async function runAgents(opts: { admin: Admin; durable: Admin; ctx: RunContext; only?: 'coach' | 'nurture_build' | 'oliver' | 'offers' }) {
   const { admin, durable, ctx } = opts;
   const now = Date.now();
   const deadline = now + 21_500;
@@ -31,6 +31,10 @@ export async function runAgents(opts: { admin: Admin; durable: Admin; ctx: RunCo
       // OLIVER has a run of his own (22 Dec 2026, netlify/functions/oliver.mts). Last in the
       // shared run, he was left with no time: 179 steps due, none done.
       report.oliver = await runOliver({ admin, durable, ctx, ws, now, store, rules, followUps: idx.followUps || {} });
+    } else if (opts.only === 'offers') {
+      // THE OFFERS have a run of their own too (24 Dec 2026, netlify/functions/offers.mts). After
+      // the wake-ups in the shared run they were left with no time: 60 on the list, none sent.
+      report.offers = await runOffers({ admin, durable, ctx, ws, now, store, rule: rules.get(RULE.offers), followUps: idx.followUps || {} });
     } else if (opts.only === 'coach' || (!opts.only && coachDue(store, now))) {
       const r = await runCoach(admin, ws, now, store, deadline);
       report.coach = r ? r.headline : 'numbers gathered; the report is written on the next run';
@@ -42,10 +46,6 @@ export async function runAgents(opts: { admin: Admin; durable: Admin; ctx: RunCo
       // So does her list of quiet people to wake up: at most one run in three, so if it ever fails the other agents still work.
       try { report.wake = await runWakeUp({ admin, durable, ctx, ws, now, store, rule: rules.get(RULE.nurture), followUps: idx.followUps || {} }); }
       catch (e) { report.wake = { error: e instanceof Error ? e.message : 'failed' }; }
-    } else if (!opts.only && rules.get(RULE.offers)?.enabled && offersDue(store, now) && Math.floor(now / 300_000) % 3 === 1) {
-      // The day's offers list, on a different run than the wake-up list.
-      try { report.offers = await runOffers({ admin, durable, ctx, ws, now, store, rule: rules.get(RULE.offers), followUps: idx.followUps || {} }); }
-      catch (e) { report.offers = { error: e instanceof Error ? e.message : 'failed' }; }
     } else {
       const followUps = idx.followUps || {};
       // CHARLOTTE first: a booking made a minute ago should be asked for LinkedIn on this run.
@@ -83,10 +83,6 @@ export async function runAgents(opts: { admin: Admin; durable: Admin; ctx: RunCo
       if (!opts.only && !wakeDue(store, now) && ctx.hasTime()) {
         try { report.wake = await runWakeUp({ admin, durable, ctx, ws, now, store, rule: rules.get(RULE.nurture), followUps }); }
         catch (e) { report.wake = { error: e instanceof Error ? e.message : 'failed' }; }
-      }
-      if (!opts.only && !offersDue(store, now) && ctx.hasTime()) {
-        try { report.offers = await runOffers({ admin, durable, ctx, ws, now, store, rule: rules.get(RULE.offers), followUps }); }
-        catch (e) { report.offers = { error: e instanceof Error ? e.message : 'failed' }; }
       }
       if (ctx.hasTime()) {
         if (opts.only === 'nurture_build') store.nurture = undefined;
