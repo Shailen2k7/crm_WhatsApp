@@ -10,7 +10,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { AI_MODEL } from '@/lib/ai/brain';
 import { NO_CHASE_RE } from '@/lib/ai/engine';
-import { addCost, usd } from '@/lib/ai/cost';
+import { addCost, usd, SAVER_MODEL } from '@/lib/ai/cost';
 import { loadState } from '@/lib/ai/store';
 import { agentNote } from '@/lib/team/notes';
 import { ecosystemStatesByConv, heldByEcosystem } from '@/lib/automation/ecosystem';
@@ -190,14 +190,14 @@ export async function claimAndSend(
 }
 
 // ---- Claude ---------------------------------------------------------------------------
-/** One structured Claude call (latest model, server-side fallback, strict JSON schema, cached system prompt). */
+/** One structured Claude call (Sonnet, 26 Dec 2026: half the price; `strong` keeps Opus for the few decisions that cancel a call; server-side fallback, strict JSON schema, cached system prompt). */
 export async function askClaude<T>(store: AgentsStore, now: number, opts: {
-  system: string; user: string; schema: Record<string, unknown>; maxTokens: number; timeoutMs: number; effort?: 'low' | 'medium' | 'high';
+  system: string; user: string; schema: Record<string, unknown>; maxTokens: number; timeoutMs: number; effort?: 'low' | 'medium' | 'high'; strong?: boolean;
 }): Promise<T> {
   if (!process.env.ANTHROPIC_API_KEY) throw new Error('ANTHROPIC_API_KEY is not set');
   const client = new Anthropic({ maxRetries: 0, timeout: opts.timeoutMs });
   const res = await client.beta.messages.create({
-    model: AI_MODEL,
+    model: opts.strong ? AI_MODEL : SAVER_MODEL,
     max_tokens: opts.maxTokens,
     betas: ['server-side-fallback-2026-07-01'],
     fallbacks: 'default',

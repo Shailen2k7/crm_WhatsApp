@@ -131,6 +131,38 @@ export function RelayShell({
     return () => mq.removeEventListener('change', apply);
   }, []);
 
+  // ---- a link straight to one chat (?chat=<id>, from Taskorra; 26 Dec 2026) --
+  // Taken off the address at once. The chat and its lead are fetched by id, so an
+  // old chat opens without waiting for the whole list.
+  const [linkChat, setLinkChat] = useState<string | null>(null);
+  const listReady = conversations.length > 0;
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const id = url.searchParams.get('chat');
+    if (!id || !/^[0-9a-f-]{36}$/i.test(id)) return;
+    url.searchParams.delete('chat');
+    window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
+    setNav('chat');
+    setLinkChat(id);
+  }, []);
+  useEffect(() => {
+    if (!linkChat || !listReady) return;
+    let cancelled = false;
+    (async () => {
+      const { data: conv } = await supabase.from('relay_conversations').select('*').eq('id', linkChat).maybeSingle();
+      if (cancelled) return;
+      if (!conv) { setLinkChat(null); return; }
+      const leadId = (conv as RelayConversation).lead_id;
+      if (leadId) {
+        const { data: lead } = await supabase.from('leads').select('*').eq('id', leadId).maybeSingle();
+        if (cancelled) return;
+        if (lead) setLeads((prev) => (prev.some((l) => l.id === leadId) ? prev : [lead as Lead, ...prev]));
+      }
+      setConversations((prev) => (prev.some((c) => c.id === linkChat) ? prev : [...prev, conv as RelayConversation]));
+    })();
+    return () => { cancelled = true; };
+  }, [supabase, linkChat, listReady]);
+
   // ---- member names --------------------------------------------------------
   useEffect(() => {
     let cancelled = false;
@@ -430,6 +462,12 @@ export function RelayShell({
     () => contacts.find((c) => c.key === selectedKey) ?? null,
     [contacts, selectedKey]
   );
+
+  useEffect(() => {
+    if (!linkChat) return;
+    const hit = contacts.find((c) => c.conversationId === linkChat);
+    if (hit) { setSelectedKey(hit.key); setLinkChat(null); }
+  }, [contacts, linkChat]);
 
   /**
    * Clearing the unread badge.

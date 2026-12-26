@@ -156,6 +156,18 @@ export async function cancelMeetingSigned(args: { token: string; reason: string;
   } catch { return false; }
 }
 
+/** A teammate cancels the call from the chat (26 Dec 2026): the CRM cancels it, emails the customer and logs it. */
+export async function cancelMeetingByStaff(args: { token: string; offer: boolean }): Promise<{ ok: boolean; emailed: boolean; reason: string | null }> {
+  try {
+    const res = await fetch(`${CRM_BASE}/api/booking/manage`, {
+      method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(15_000),
+      body: JSON.stringify({ token: args.token, action: 'cancel', by: 'staff', offer: args.offer }),
+    });
+    const j = (await res.json().catch(() => null)) as { ok?: boolean; emailed?: boolean; reason?: string } | null;
+    return { ok: res.ok && !!j?.ok, emailed: !!j?.emailed, reason: j?.reason || (res.ok ? null : `the CRM answered ${res.status}`) };
+  } catch (e) { return { ok: false, emailed: false, reason: e instanceof Error && e.name === 'TimeoutError' ? 'timeout' : 'network' }; }
+}
+
 export interface MeetingLite {
   id: string; starts_at: string; status: string; created_at: string; meet_link: string | null; manage_token: string | null;
 }

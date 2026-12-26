@@ -2,24 +2,28 @@
 // WHAT CLAUDE COSTS A DAY (Shailen, 23 Dec 2026: "keep the cost under 2-3 on daily basis").
 // -----------------------------------------------------------------------------
 // Every Claude call the system makes adds its price here, per IST day and per source:
-//   relay_settings "cost:assistant" · "cost:agents" · "cost:oliver"
+//   relay_settings "cost:assistant" · "cost:agents" · "cost:oliver" · "cost:briefs"
 // Each row is written by one job only (each job has its own lock), so nothing is lost.
 // Two rules read it:
-//   · Oliver (lib/planner/planner.ts) reads leads only while there is money left for him.
-//   · Once the day has cost ASSISTANT_SAVER_USD, the Assistant answers with Sonnet for the
-//     rest of that day. Customers always get their reply.
+//   · Oliver (lib/planner/planner.ts) and the call summaries (lib/briefs) work only while
+//     there is money left for them.
+//   · The Assistant answers with Sonnet (26 Dec 2026: half the price, tested on real chats).
+//     Once the day has cost ASSISTANT_SAVER_USD it also reads shorter history. Customers
+//     always get their reply.
 // =============================================================================
 import type { SupabaseClient } from '@supabase/supabase-js';
 
-export type CostSource = 'assistant' | 'agents' | 'oliver';
-export const COST_SOURCES: CostSource[] = ['assistant', 'agents', 'oliver'];
-/** Oliver's model: half the price of the Assistant's, and very good at this kind of work. */
+export type CostSource = 'assistant' | 'agents' | 'oliver' | 'briefs';
+export const COST_SOURCES: CostSource[] = ['assistant', 'agents', 'oliver', 'briefs'];
+/** The Assistant's, Oliver's and the call summaries' model: half the price of Opus, and very good at this work. */
 export const SAVER_MODEL = 'claude-sonnet-5-6';
 /** Anthropic's own wording for quick answers from Sonnet 5.6; without it four leads take 18 seconds instead of 10. */
 export const SAVER_QUICK = "Use absolutely minimal thinking, however long or hard the request is. Go on instinct and reply immediately. Even one line of thinking is a noticeable delay. The one exception is arithmetic that takes several steps: always work that out in your thinking, using only numbers. Your reply should still be complete. If you're missing information, look it up before you reply.";
-export const OLIVER_DAILY_USD = 1;
+export const OLIVER_DAILY_USD = 0.55;
+/** The candidate summaries for the call card in Taskorra (lib/briefs). */
+export const BRIEFS_DAILY_USD = 0.3;
 export const DAILY_TARGET_USD = 2.8;
-export const ASSISTANT_SAVER_USD = 2.4;
+export const ASSISTANT_SAVER_USD = 2.2;
 const KEEP_DAYS = 14;
 
 /** US dollars per million tokens: input, one-hour cache write, cache read, output. */
@@ -27,10 +31,12 @@ const PRICES: [RegExp, { in: number; write: number; read: number; out: number }]
   [/sonnet/, { in: 2, write: 4, read: 0.1, out: 10 }],
   [/./, { in: 4, write: 8, read: 0.2, out: 20 }],
 ];
-export interface TokenUse { input: number; written?: number | null; cached?: number | null; output: number }
+/** `written5m`: the part of `written` kept for five minutes only (a CV in the chat); it costs 1.25 times the input price, not 2. */
+export interface TokenUse { input: number; written?: number | null; written5m?: number | null; cached?: number | null; output: number }
 export function usd(model: string, u: TokenUse): number {
   const p = PRICES.find(([re]) => re.test(model))![1];
-  return (u.input * p.in + (u.written || 0) * p.write + (u.cached || 0) * p.read + u.output * p.out) / 1_000_000;
+  const short = Math.min(u.written5m || 0, u.written || 0);
+  return (u.input * p.in + short * p.in * 1.25 + ((u.written || 0) - short) * p.write + (u.cached || 0) * p.read + u.output * p.out) / 1_000_000;
 }
 
 const istDay = (now: number) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(now));
@@ -48,8 +54,8 @@ export async function loadCosts(admin: SupabaseClient, ws: string): Promise<Reco
 export async function spentToday(admin: SupabaseClient, ws: string, now: number): Promise<Record<CostSource, number> & { total: number }> {
   const all = await loadCosts(admin, ws);
   const d = istDay(now);
-  const one = { assistant: all.assistant[d] || 0, agents: all.agents[d] || 0, oliver: all.oliver[d] || 0 };
-  return { ...one, total: one.assistant + one.agents + one.oliver };
+  const one = { assistant: all.assistant[d] || 0, agents: all.agents[d] || 0, oliver: all.oliver[d] || 0, briefs: all.briefs[d] || 0 };
+  return { ...one, total: one.assistant + one.agents + one.oliver + one.briefs };
 }
 /** Adds to today's bill. Never throws: bookkeeping must not stop a reply or a send. */
 export async function addCost(admin: SupabaseClient, ws: string, source: CostSource, dollars: number, now: number): Promise<void> {

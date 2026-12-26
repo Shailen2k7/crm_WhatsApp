@@ -39,7 +39,8 @@ async function auth() {
 }
 
 async function settings(admin: NonNullable<ReturnType<typeof createAdminClient>>, ws: string) {
-  const { data } = await admin.from('relay_settings').select('key, value').eq('workspace_id', ws);
+  // Only the two rows it needs: this table holds thousands, and an unfiltered read stops at 1,000 (26 Dec 2026).
+  const { data } = await admin.from('relay_settings').select('key, value').eq('workspace_id', ws).in('key', [ORG_KEY, TOKEN_KEY]);
   const m: Record<string, string> = {};
   for (const r of data || []) if (r.value) m[r.key] = r.value;
   return m;

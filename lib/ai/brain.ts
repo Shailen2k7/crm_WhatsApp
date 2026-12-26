@@ -42,7 +42,9 @@ export interface LeadFacts {
   created_by?: string | null;
 }
 
-export interface ChatFile { name: string; text?: string; pdfBase64?: string; imageBase64?: string; mime?: string }
+export interface ChatFile {
+  /** Read on an earlier reply and already assessed: only a shorter text comes along, or none (26 Dec 2026, cost). */
+  seen?: boolean; name: string; text?: string; pdfBase64?: string; imageBase64?: string; mime?: string }
 
 export interface ChatContext {
   now: number;
@@ -60,6 +62,8 @@ export interface ChatContext {
   learned?: string;
   /** Someone on the team (or an automated message) wrote after the customer's last message: only the call is checked. */
   callCheck?: boolean;
+  /** Today's Claude money is nearly used: only the last 30 messages are read (lib/ai/cost.ts). */
+  lean?: boolean;
 }
 
 /** A clock time ("2:45", "4 pm", "at 6"): they have said when they can talk. */
@@ -257,7 +261,9 @@ export function buildPrompt(ctx: ChatContext): Anthropic.Beta.BetaContentBlockPa
       fileNotes.push('A photo they sent is attached above.');
     } else if (f.text) {
       blocks.push({ type: 'text', text: `Text of the document "${f.name}":\n<document>\n${f.text}\n</document>` });
-      fileNotes.push(`The text of "${f.name}" is above.`);
+      fileNotes.push(f.seen ? `The start and end of "${f.name}" are above. You read all of it earlier and assessed it, so do not ask for it again.` : `The text of "${f.name}" is above.`);
+    } else if (f.seen) {
+      fileNotes.push(`You read "${f.name}" earlier in this chat and assessed it. Do not ask for it again.`);
     } else {
       fileNotes.push(`The document "${f.name}" could not be read.`);
     }
@@ -275,7 +281,7 @@ export function buildPrompt(ctx: ChatContext): Anthropic.Beta.BetaContentBlockPa
       '# What we know', facts,
       '# Files they sent', fileNotes.length ? fileNotes.join('\n\n') : 'None.',
       "# Shailen's calendar: times that can be booked", slotText,
-      '# The conversation (oldest first)', transcript(ctx.messages),
+      '# The conversation (oldest first)', transcript(ctx.lean ? ctx.messages.slice(-30) : ctx.messages),
       'Decide the next step for this chat and return the JSON object.',
     ].join('\n\n'),
   });
@@ -286,7 +292,7 @@ export type ThinkResult =
   | { ok: true; decision: Decision; usage: { input: number; output: number; cached: number; written?: number } }
   | { ok: false; error: string; retryable: boolean };
 
-export type Thinker = (ctx: ChatContext, opts: { signal?: AbortSignal; timeoutMs: number; model?: string; onUsage?: (u: { model: string; input: number; output: number; cached: number; written: number }) => void }) => Promise<ThinkResult>;
+export type Thinker = (ctx: ChatContext, opts: { signal?: AbortSignal; timeoutMs: number; model?: string; onUsage?: (u: { model: string; input: number; output: number; cached: number; written: number; written5m?: number }) => void }) => Promise<ThinkResult>;
 
 /** Hindi in either script. The chat is in English only (Shailen, 22 Dec 2026). */
 const HINDI_WORDS = /\b(aap|aapka|aapki|aapke|aapko|hai|hain|kya|kaise|kaisa|nahi|nahin|kijiye|kariye|dijiye|bata|batao|bataiye|karte|karna|raha|rahe|rahi|mujhe|humein|hum|aur|ji|theek|accha|abhi|kaam|baat|koi|bhi|liye|mein|thoda|padhai|sakte|chahiye|dhanyavaad|shukriya|namaste)\b/gi;
@@ -300,13 +306,13 @@ const systemBlocks = (learned?: string) => [
 
 /**
  * Keeps the instructions in Claude's memory for another hour (Shailen, 23 Dec 2026: lower the cost).
- * Loading them again after an hour without chats costs about 19 cents; this costs half a cent and
+ * Loading them again after an hour without chats costs about 10 cents; this costs a quarter of a cent and
  * answers nobody. The request must match "think" exactly (model, schema, system) to reach the same memory.
  */
 export async function keepWarm(learned: string | undefined, australia: boolean, timeoutMs: number): Promise<{ model: string; input: number; output: number; cached: number; written: number }> {
   const client = new Anthropic({ maxRetries: 0, timeout: timeoutMs });
   const res = await client.beta.messages.create({
-    model: AI_MODEL, max_tokens: 1, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default',
+    model: SAVER_MODEL, max_tokens: 1, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default',
     output_config: { effort: 'low', format: { type: 'json_schema', schema: (australia ? AUS_DECISION_SCHEMA : DECISION_SCHEMA) as unknown as Record<string, unknown> } },
     system: systemBlocks(learned),
     messages: [{ role: 'user', content: 'Nothing to do.' }],
@@ -320,7 +326,7 @@ export const think: Thinker = async (ctx, opts) => {
   const client = new Anthropic({ maxRetries: 0, timeout: opts.timeoutMs });
   try {
     const res = await client.beta.messages.create({
-      model: opts.model || AI_MODEL,
+      model: opts.model || SAVER_MODEL,
       max_tokens: 6000,
       // If a safety filter declines the request, the API re-runs it on its fallback model in the same call.
       betas: ['server-side-fallback-2026-07-01'],
@@ -331,13 +337,13 @@ export const think: Thinker = async (ctx, opts) => {
       // Shailen's taught answers follow it, cached as well (they change only when he teaches something).
       system: [
         ...systemBlocks(ctx.learned),
-        ...(opts.model === SAVER_MODEL ? [{ type: 'text' as const, text: SAVER_QUICK }] : []),
+        ...((opts.model || SAVER_MODEL) === SAVER_MODEL ? [{ type: 'text' as const, text: SAVER_QUICK }] : []),
       ],
       messages: [{ role: 'user', content: buildPrompt(ctx) }],
     }, { signal: opts.signal });
 
     // Paid for whether or not the answer is usable.
-    opts.onUsage?.({ model: res.model, input: res.usage.input_tokens, output: res.usage.output_tokens, cached: res.usage.cache_read_input_tokens ?? 0, written: res.usage.cache_creation_input_tokens ?? 0 });
+    opts.onUsage?.({ model: res.model, input: res.usage.input_tokens, output: res.usage.output_tokens, cached: res.usage.cache_read_input_tokens ?? 0, written: res.usage.cache_creation_input_tokens ?? 0, written5m: res.usage.cache_creation?.ephemeral_5m_input_tokens ?? 0 });
     if (res.stop_reason === 'refusal') return { ok: false, error: 'The model declined to answer this chat.', retryable: false };
     if (res.stop_reason === 'max_tokens') return { ok: false, error: 'The answer was cut off.', retryable: true };
     const text = res.content.map((b) => (b.type === 'text' ? b.text : '')).join('').trim();
@@ -474,7 +480,7 @@ export function checkDecision(d: Decision, ctx: ChatContext): Checked {
     if (ctx.australia || d.verdict === 'none') return reviewCall();
     // Someone closed as a job seeker who then shows a real career is assessed normally.
     if (other ? ctx.state.others?.[other] : before && !/^job.seeker/.test(before)) return reviewCall();
-    const hasProfile = ctx.files.some((f) => f.pdfBase64 || f.imageBase64 || (f.text && f.text.length > 200))
+    const hasProfile = ctx.files.some((f) => f.seen || f.pdfBase64 || f.imageBase64 || (f.text && f.text.length > 200))
       || quickAnswer(ctx.messages).answered
       || ctx.messages.filter((m) => m.direction === 'in' && !/filled (in|out) your form/i.test(m.body || '')).map((m) => m.body || '').join(' ').length > (other ? 40 : 100);
     if (!hasProfile && !NO_CV_VERDICTS.includes(d.verdict)) {

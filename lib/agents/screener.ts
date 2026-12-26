@@ -244,7 +244,7 @@ export async function runScreener(opts: {
       verdict = await askClaude<{ decision: ScreenDecision; reason: string }>(store, now, {
         system: SCREEN_PROMPT,
         user: briefOf({ lead, meeting: m, camp, hasCv, hasLinkedIn, asked: reached, chat, now }),
-        schema: SCREEN_SCHEMA, maxTokens: 400, timeoutMs: Math.max(5_000, Math.min(12_000, 20_000 - ctx.elapsedMs())),
+        schema: SCREEN_SCHEMA, maxTokens: 400, strong: true, timeoutMs: Math.max(5_000, Math.min(12_000, 20_000 - ctx.elapsedMs())),
       });
     } catch (err) { out.skipped.push(`${name}: ${err instanceof Error ? err.message : 'Claude failed'}`); continue; }
     // A cancel needs us to have asked first, unless they were rated not eligible or want something we do not do.

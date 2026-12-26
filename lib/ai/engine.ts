@@ -43,7 +43,7 @@ import {
 import { loadLearned, learnedBlock } from './learned';
 import { asksForCv, isManualLead } from '@/lib/manual-leads';
 import { applyAus } from '@/lib/aus/james';
-import { addCost, spentToday, usd, ASSISTANT_SAVER_USD, SAVER_MODEL } from './cost';
+import { addCost, spentToday, usd, ASSISTANT_SAVER_USD } from './cost';
 import { NOT_ELIGIBLE_MESSAGE, JOB_SEEKER_MESSAGE, JOB_SEEKER_AUS_MESSAGE, DOCTOR_ROUTE_MESSAGE, DENTIST_ROUTE_MESSAGE } from './playbook';
 import { type FollowUpEntry,
   loadConfig, loadIndex, loadState, loadStates, record, saveIndex, saveState,
@@ -176,7 +176,7 @@ interface Run {
   ws: string; now: number; config: AiConfig; idx: AiIndex; aiUser: string | null; report: RunReport;
   /** Shailen's taught answers, rendered once per run. */
   learned?: string;
-  /** The day's Claude bill has reached its limit: answer with the cheaper model (lib/ai/cost.ts). */
+  /** The day's Claude bill is close to its limit: read shorter chats (lib/ai/cost.ts). */
   saver?: boolean;
   /** Dollars spent on Claude in this run. */
   spend: number;
@@ -258,7 +258,7 @@ export async function runAssistant(opts: {
     }
 
     // 2b. Chats paused for almost an hour: keep the instructions in Claude's memory (cheaper than loading them again).
-    if (!run.saver && deps0(opts) && ctx.elapsedMs() < 8_000) {
+    if (deps0(opts) && ctx.elapsedMs() < 8_000) {
       for (const kind of ['gtv', 'aus'] as const) {
         const w = idx.warm?.[kind];
         const age = now - ms(w?.touched);
@@ -355,19 +355,20 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
     return settle(null, '');
   }
   const [files, slots, meetings] = await Promise.all([
-    readFiles(admin, messages),
+    // Once their profile is assessed, a CV or photo they sent earlier is not read in full on every reply.
+    readFiles(admin, messages, assessedAt(state)),
     deps.freeSlots(admin, run.config.bookingSlug, conv.phone_e164, now),
     meetingsFor(admin, ws, { leadId: conv.lead_id, phoneE164: conv.phone_e164, email: lead?.email ?? null }),
   ]);
-  const chat: ChatContext = { now, phoneE164: conv.phone_e164, lead, state, messages, files, slots, meetings, australia, learned: run.learned, callCheck };
+  const chat: ChatContext = { now, phoneE164: conv.phone_e164, lead, state, messages, files, slots, meetings, australia, learned: run.learned, callCheck, lean: run.saver };
 
   const timeoutMs = Math.min(THINK_TIMEOUT_MS, AI_BUDGET.hardStopMs - 4_000 - run.ctx.elapsedMs());
   if (timeoutMs < 6_000) return;                       // not enough of this run left; the next one takes it
   state.claim = { inboundId: newest.id, attempts };
   await saveState(durable, ws, conv.id, state);
-  const thought = await deps.think(chat, { signal: run.ctx.signal, timeoutMs, model: run.saver ? SAVER_MODEL : undefined, onUsage: (u) => {
+  const thought = await deps.think(chat, { signal: run.ctx.signal, timeoutMs, onUsage: (u) => {
     run.spend += usd(u.model, u);
-    if (!run.saver) (idx.warm ??= {})[australia ? 'aus' : 'gtv'] = { used: new Date(now).toISOString(), touched: new Date(now).toISOString() };
+    (idx.warm ??= {})[australia ? 'aus' : 'gtv'] = { used: new Date(now).toISOString(), touched: new Date(now).toISOString() };
   } });
 
   if (!thought.ok) {
@@ -428,12 +429,18 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
 }
 
 /** The customer's recent files, read so the brain can see them. */
-export async function readFiles(admin: Admin, messages: ChatMessage[]): Promise<ChatFile[]> {
+/** When someone in this chat was last assessed. Files from before that were read in full for it; a minute's room for one that arrived meanwhile. */
+const assessedAt = (s: AiState): number => Math.max(0, ms(s.verdictAt), ms(s.ausRouteAt), ...Object.values(s.others || {}).map((o) => ms(o.at))) - 60_000;
+/** The start of a CV (who they are now) and its end (their studies) are what later replies need. */
+const SEEN_HEAD = 2000, SEEN_TAIL = 1000;
+export async function readFiles(admin: Admin, messages: ChatMessage[], assessed = 0): Promise<ChatFile[]> {
   const inbound = messages.filter((m) => m.direction === 'in' && m.media_path).slice(-15);
   const docs = inbound.filter((m) => m.media_type === 'document').slice(-2);
   const images = inbound.filter((m) => m.media_type === 'image').slice(-2);
   const load = async (m: ChatMessage): Promise<ChatFile> => {
-    const name = m.media_name || 'file';
+    const name = m.media_name || (m.media_type === 'image' ? 'a photo they sent' : 'file');
+    const seen = ms(m.created_at) < assessed;
+    if (seen && m.media_type === 'image') return { name, seen };
     try {
       const { data, error } = await admin.storage.from(RELAY_BUCKET).download(m.media_path as string);
       if (error || !data) return { name };
@@ -444,7 +451,8 @@ export async function readFiles(admin: Admin, messages: ChatMessage[]): Promise<
         return { name, imageBase64: buf.toString('base64'), mime };
       }
       const cv = await extractCv(buf, name, m.media_mime).catch(() => null);
-      if (cv && cv.text.length >= 400) return { name, text: cv.text };
+      if (cv && cv.text.length >= 400) return seen && cv.text.length > SEEN_HEAD + SEEN_TAIL + 500 ? { name, seen, text: `${cv.text.slice(0, SEEN_HEAD)}\n[…]\n${cv.text.slice(-SEEN_TAIL)}` } : { name, text: cv.text };
+      if (seen) return { name, seen };
       // A scanned or oddly encoded PDF: let the model read the pages themselves.
       const isPdf = (m.media_mime || '').includes('pdf') || /\.pdf$/i.test(name);
       if (isPdf && buf.byteLength <= 6_000_000) return { name, pdfBase64: buf.toString('base64') };

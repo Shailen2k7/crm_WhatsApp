@@ -8,6 +8,8 @@ import { getStageMeta, getVisaMeta } from '@/lib/types';
 import type { Contact } from '@/lib/contacts';
 import { initialsOf, avatarTint, formatPhone } from '@/lib/phone';
 
+import { NextCallCard } from '@/components/next-call-card';
+
 const CRM_URL = 'https://crm.migrizo.com';
 
 function fmtDate(iso: string | null): string {
@@ -179,6 +181,7 @@ export function CrmPanel({
         </div>
       </div>
 
+      <NextCallCard leadId={lead.id} phone={contact.phoneE164 || lead.phone} firstName={(lead.full_name || 'The customer').split(' ')[0]} />
       <NurtureCard phone={contact.phoneE164 || lead.phone} hotOrSpotlight={lead.stage === 'hot' || !!(lead as { is_spotlight?: boolean }).is_spotlight || contact.spotlight} />
 
       {/* Fields */}
@@ -254,7 +257,7 @@ export function CrmPanel({
       {/* Back to the CRM */}
       <div style={{ padding: '4px 18px 22px' }}>
         <a
-          href={`${CRM_URL}/leads`}
+          href={`${CRM_URL}/leads?lead=${lead.id}`}
           target="_blank"
           rel="noopener noreferrer"
           style={{

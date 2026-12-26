@@ -51,7 +51,10 @@ export async function updateSession(request: NextRequest) {
 
     const u = request.nextUrl.clone();
     u.pathname = '/login';
-    u.searchParams.set('next', path);
+    // a direct link to one chat (from Taskorra) still opens it after signing in
+    const chat = u.searchParams.get('chat');
+    u.searchParams.delete('chat');
+    u.searchParams.set('next', chat && /^[0-9a-f-]{36}$/i.test(chat) ? `${path}?chat=${chat}` : path);
     return NextResponse.redirect(u);
   }
   if (user && path === '/login') {

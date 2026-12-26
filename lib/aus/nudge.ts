@@ -57,13 +57,13 @@ export function nudgeText(name: string | null, link: string, askProfile: boolean
 
 /** Saves the message in the chat, sends it, stamps the result. The claim row is the lock. */
 export async function sendNudge(admin: SupabaseClient, durable: SupabaseClient, ctx: RunContext, o: {
-  ws: string; leadId: string; conv: string; phone: string; key: string; text: string;
+  ws: string; leadId: string | null; conv: string; phone: string; key: string; text: string; /** What this message is, for the history row. */ detail?: string;
 }): Promise<{ sent: boolean; error?: string }> {
   const client = await clientBlock(admin, o.ws, { conversationId: o.conv, phoneE164: o.phone }, ctx.cache);
   if (client) return { sent: false, error: client };
   if (!ctx.takeSend()) return { sent: false, error: 'run budget' };
   const { data: claim, error } = await durable.from('relay_automation_sent').insert({
-    workspace_id: o.ws, automation_key: o.key, lead_id: o.leadId, phone_e164: o.phone, method: 'text', detail: 'asked for a call time', ok: false, error: 'in flight', attempts: 1,
+    workspace_id: o.ws, automation_key: o.key, lead_id: o.leadId, phone_e164: o.phone, method: 'text', detail: o.detail || 'asked for a call time', ok: false, error: 'in flight', attempts: 1,
   }).select('id').single();
   if (error || !claim) { ctx.giveBackSend(); return { sent: false, error: `could not claim${error ? `: ${error.message.slice(0, 80)}` : ''}` }; }
   const done = (ok: boolean, err: string | null) => durable.from('relay_automation_sent').update({ ok, error: err }).eq('id', (claim as { id: string }).id);
