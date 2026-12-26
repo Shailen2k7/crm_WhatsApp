@@ -26,6 +26,7 @@ import { RELAY_BUCKET, MAX_UPLOAD_BYTES, mediaPath, safeFilename, mimeFor, prese
 import { linkOrCreateLead } from '@/lib/lead-link';
 import { captureCvFromDocument } from '@/lib/cv-capture';
 import { createHmac, timingSafeEqual } from 'crypto';
+import { readableBody, templateValues } from '@/lib/readable';
 import { providerFor } from '@/lib/whatsapp-provider';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
@@ -243,16 +244,20 @@ export async function POST(req: Request) {
               const m = (message || {}) as Record<string, unknown>;
               let body = typeof m.message === 'string' ? m.message.trim() : '';
               const tplName = String(m.template_name || (m.template as Record<string, unknown> | undefined)?.name || '');
+              // Interakt sends only the blanks of its own templates, as code: the wording comes from our list.
+              const blanks = templateValues(body);
+              const asCode = blanks ? readableBody(body) : '';
+              if (blanks) body = '';
               if (!body && tplName) {
                 const { data: tpl } = await admin
                   .from('relay_templates').select('body')
                   .eq('workspace_id', ws0.id).ilike('name', tplName).maybeSingle();
-                if (tpl?.body) body = tpl.body;
+                if (tpl?.body) body = (blanks || []).reduce((t, v, i) => t.replace(new RegExp(`\\{\\{\\s*${i + 1}\\s*\\}\\}`, 'g'), () => v), tpl.body as string);
               }
               if (!body) {
-                body = m.is_template_message
+                body = asCode || (m.is_template_message
                   ? 'Template sent from the Interakt dashboard'
-                  : 'Sent from the Interakt dashboard';
+                  : 'Sent from the Interakt dashboard');
               }
               await admin.from('relay_messages').insert({
                 workspace_id: ws0.id,
@@ -317,7 +322,8 @@ export async function POST(req: Request) {
 
       // Interakt sends Python's literal "None" as the caption of caption-less
       // media. Rendering the word "None" under a client's CV looks broken.
-      let bodyText = message?.message || '';
+      // A shared contact arrives as code: keep the name and number (Shailen, 26 Dec 2026).
+      let bodyText = readableBody(message?.message);
       if (mediaType && (bodyText === 'None' || bodyText === 'null')) bodyText = '';
 
       const { data: inserted, error: msgErr } = await admin
@@ -426,7 +432,7 @@ export async function POST(req: Request) {
         });
         if ((linked.action === 'linked' || linked.action === 'created') && linked.leadName) who = linked.leadName;
       }
-      const previewText = message?.message || (mediaType ? `📎 ${mediaType === 'image' ? 'Photo' : mediaType === 'document' ? 'Document' : 'Attachment'}` : 'New message');
+      const previewText = readableBody(message?.message) || (mediaType ? `📎 ${mediaType === 'image' ? 'Photo' : mediaType === 'document' ? 'Document' : 'Attachment'}` : 'New message');
       await pushToWorkspace(admin, ws.id, {
         title: `${who} · Migrizo WhatsApp`,
         body: previewText.slice(0, 140),

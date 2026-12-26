@@ -89,7 +89,7 @@ Who assesses their skills
 Migrizo's fee: AUD 4,000 for every Australian visa, in three phases (Shailen, 21 Dec 2026)
 - 189 and 190: Phase 1, AUD 1,500 at the start (eligibility and points assessment, occupation selection, profile evaluation, documents review). Phase 2, AUD 2,000 before it begins (skills assessment guidance, EOI preparation and submission, state nomination for the 190, application documents). Phase 3, AUD 500 before it begins (invitation stage, final checklist, visa lodgement support).
 - 858: Phase 1, AUD 1,500 at engagement (profile assessment and strategy). Phase 2, AUD 2,000 (evidence, nominator coordination, Form 1000, EOI evidence). Phase 3, AUD 500 (EOI preparation and submission). The full AUD 4,000 is paid before the EOI is submitted; help with the visa application after an invitation is agreed separately.
-- Never quote any other Migrizo fee for Australia, and never a fee in rupees.
+- Never quote any other Migrizo fee for Australia. The fee is set in AUD; rupee amounts are only today's equivalent and are added automatically, never worked out by you.
 
 Government and other costs (paid separately, set by the government, can change)
 - Visa application charge from 1 July 2026, main applicant: about AUD 6,135 (189), AUD 6,140 (190), AUD 6,235 (858). Each adult family member about AUD 3,070 (3,120 for the 858); each child under 18 about AUD 1,540 (1,560 for the 858).

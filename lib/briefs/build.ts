@@ -11,6 +11,7 @@
 //               missing stays empty and the card says "Not known".
 // Pure apart from think(). The run is lib/briefs/run.ts.
 // =============================================================================
+import { readableBody } from '@/lib/readable';
 import Anthropic from '@anthropic-ai/sdk';
 import { SAVER_MODEL, SAVER_QUICK, usd } from '@/lib/ai/cost';
 
@@ -169,7 +170,7 @@ export function recordText(a: { meeting: MeetingRow; lead: LeadRow | null; brief
   const line = (m: MsgRow) => {
     const who = m.is_internal ? 'Team note' : m.direction === 'in' ? 'Them' : 'Us';
     // Our own templates are long and always the same: the start says enough.
-    const body = cut(m.body || (m.media_type ? `[${m.media_type}]` : ''), m.template_name ? 140 : m.direction === 'in' ? 500 : 320);
+    const body = cut(readableBody(m.body) || (m.media_type ? `[${m.media_type}]` : ''), m.template_name ? 140 : m.direction === 'in' ? 500 : 320);
     return body ? `${who}: ${body}` : '';
   };
   return [

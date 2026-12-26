@@ -8,10 +8,11 @@
 
 import mammoth from 'mammoth';
 import { extractText, getDocumentProxy } from 'unpdf';
+import WordExtractor from 'word-extractor';
 
 export const PROFILE_CAP_BYTES = 10 * 1024;
 
-export type CvKind = 'pdf' | 'docx' | 'text' | 'unsupported';
+export type CvKind = 'pdf' | 'docx' | 'doc' | 'rtf' | 'html' | 'text' | 'unsupported';
 
 export interface Extracted {
   kind: CvKind;
@@ -27,8 +28,30 @@ export function kindOf(filename: string, mime?: string | null): CvKind {
   const m = (mime || '').toLowerCase();
   if (f.endsWith('.pdf') || m === 'application/pdf') return 'pdf';
   if (f.endsWith('.docx') || m.includes('wordprocessingml')) return 'docx';
+  if (f.endsWith('.doc') || m === 'application/msword') return 'doc';
+  if (f.endsWith('.rtf') || m.includes('rtf')) return 'rtf';
   if (f.endsWith('.txt') || m.startsWith('text/plain')) return 'text';
   return 'unsupported';
+}
+
+/** An old Word file (.doc, Word 97 to 2003): body text, plus headers and text boxes, where many CVs keep the name and contacts. */
+async function textOfWord(buf: Buffer): Promise<string> {
+  const d = await new WordExtractor().extract(buf);
+  return [d.getHeaders({ includeFooters: false }), d.getBody(), d.getTextboxes({ includeHeadersAndFooters: false })].map((t) => (t || '').trim()).filter(Boolean).join('\n\n');
+}
+
+/** Files named .doc that are really RTF or a saved web page (job sites export these). */
+function textOfRtf(rtf: string): string {
+  return rtf
+    .replace(/\{\\\*?\\?(fonttbl|colortbl|stylesheet|info|pict|themedata|datastore|listtable|listoverridetable|generator|latentstyles)(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\}/g, '')
+    .replace(/\\'([0-9a-f]{2})/gi, (_, h: string) => Buffer.from(h, 'hex').toString('latin1'))
+    .replace(/\\u(-?\d+)\s?\??/g, (_, n: string) => String.fromCharCode((Number(n) + 65536) % 65536))
+    .replace(/\\(par|line|row|sect|page)\b\s?/g, '\n').replace(/\\(tab|cell)\b\s?/g, ' ')
+    .replace(/\\[a-z]+-?\d*\s?/gi, '').replace(/\\([{}\\])/g, '$1').replace(/[{}]/g, '');
+}
+function textOfHtml(html: string): string {
+  return html.replace(/<(style|script|head)[\s\S]*?<\/\1>/gi, ' ').replace(/<br\s*\/?>|<\/(p|div|tr|li|h\d|table)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#(\d+);/g, (_, n: string) => String.fromCharCode(Number(n)));
 }
 
 async function textOf(kind: CvKind, buf: Buffer): Promise<string> {
@@ -38,11 +61,18 @@ async function textOf(kind: CvKind, buf: Buffer): Promise<string> {
     return text;
   }
   if (kind === 'docx') {
-    const { value } = await mammoth.extractRawText({ buffer: buf });
-    return value;
+    // The second reader also sees text boxes, and files the first one cannot open.
+    const value = await mammoth.extractRawText({ buffer: buf }).then((r) => r.value, () => '');
+    if (value.trim().length >= 300) return value;
+    const other = await textOfWord(buf).catch(() => '');
+    if (!value.trim() && !other.trim()) throw new Error('This Word file could not be opened.');
+    return other.trim().length > value.trim().length ? other : value;
   }
+  if (kind === 'doc') return textOfWord(buf);
+  if (kind === 'rtf') return textOfRtf(buf.toString('latin1'));
+  if (kind === 'html') return textOfHtml(buf.toString('utf8'));
   if (kind === 'text') return buf.toString('utf8');
-  throw new Error('Unsupported file type. PDF, DOCX or TXT only.');
+  throw new Error('Unsupported file type. PDF, Word (.doc or .docx), RTF or TXT only.');
 }
 
 function clean(raw: string): string {
@@ -207,26 +237,43 @@ function sections(text: string): { heading: string; body: string[] }[] {
   return out;
 }
 
+/** Whole lines from the top until the room is used up. One very long line is cut, never dropped. */
+function fitLines(text: string, room: number): string {
+  let cut = '';
+  let used = 0;
+  for (const line of text.split('\n')) {
+    const size = bytes(line) + 1;
+    if (used + size > room) {
+      if (used < room / 2) cut += Buffer.from(line, 'utf8').subarray(0, room - used).toString('utf8').replace(/\uFFFD+$/, '');
+      break;
+    }
+    cut += line + '\n';
+    used += size;
+  }
+  return cut.trimEnd();
+}
+
 export function condense(text: string, cap = PROFILE_CAP_BYTES): { text: string; condensed: boolean } {
   if (bytes(text) <= cap) return { text, condensed: false };
-  let secs = sections(text).filter((s) => !DROP_HEADINGS.some((r) => r.test(s.heading)));
-  let joined = secs.map((s) => [s.heading, ...s.body].filter(Boolean).join('\n')).join('\n\n');
-  if (bytes(joined) <= cap) return { text: joined, condensed: true };
+  const join = (list: { heading: string; body: string[] }[]) => list.map((s) => [s.heading, ...s.body].filter(Boolean).join('\n')).join('\n\n');
+  const secs = sections(text).filter((s) => !DROP_HEADINGS.some((r) => r.test(s.heading)));
+  const whole = join(secs);
+  // "Languages" or "References" near the top can take the whole CV with it when nothing after it
+  // looks like a heading: then the full text is the safer one to shorten.
+  const base = bytes(whole) >= cap / 2 ? whole : text;
+  if (bytes(base) <= cap) return { text: base, condensed: true };
   const ranked = secs
     .map((s) => ({ s, rank: KEEP_HEADINGS.findIndex((r) => r.test(s.heading)) }))
     .filter((x) => x.rank >= 0 || x.s.heading === '')
     .sort((a, b) => (a.rank === -1 ? -1 : a.rank) - (b.rank === -1 ? -1 : b.rank));
-  secs = ranked.map((x) => x.s);
-  joined = secs.map((s) => [s.heading, ...s.body].filter(Boolean).join('\n')).join('\n\n');
-  if (bytes(joined) <= cap) return { text: joined, condensed: true };
+  const best = join(ranked.map((x) => x.s));
+  // Only trust the chosen sections when they really carry the CV. Job titles, dates and phone
+  // numbers often look like headings, and then almost nothing was left: 22,000 characters became
+  // an empty profile, the customer was told the file could not be read (26 Dec 2026).
+  const chosen = bytes(best) >= cap * 0.7 ? best : base;
+  if (bytes(chosen) <= cap) return { text: chosen, condensed: true };
   const note = '\n\n[condensed to fit the 10KB profile cap]';
-  const room = cap - bytes(note);
-  let cut = '';
-  for (const line of joined.split('\n')) {
-    if (bytes(cut + line + '\n') > room) break;
-    cut += line + '\n';
-  }
-  return { text: cut.trimEnd() + note, condensed: true };
+  return { text: fitLines(chosen, cap - bytes(note)) + note, condensed: true };
 }
 
 /**
@@ -240,10 +287,14 @@ export function condense(text: string, cap = PROFILE_CAP_BYTES): { text: string;
  * PDFs start with "%PDF"; a DOCX is a zip, so it starts with "PK\x03\x04".
  * Those settle it before the filename or declared MIME get a vote.
  */
-function sniffKind(buf: Buffer): CvKind | null {
+export function sniffKind(buf: Buffer): CvKind | null {
   if (buf.length < 4) return null;
   if (buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46) return 'pdf';
   if (buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04) return 'docx';
+  if (buf[0] === 0xd0 && buf[1] === 0xcf && buf[2] === 0x11 && buf[3] === 0xe0) return 'doc';
+  const head = buf.subarray(0, 300).toString('latin1').trimStart().toLowerCase();
+  if (head.startsWith('{\\rtf')) return 'rtf';
+  if (/^(\ufeff|\xef\xbb\xbf)?\s*(<!doctype html|<html|<\?xml[^>]*>\s*<html)/.test(head)) return 'html';
   return null;
 }
 

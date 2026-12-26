@@ -26,6 +26,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { sendMedia, sendText, mediaTypeFrom } from '@/lib/interakt';
 import { RELAY_BUCKET } from '@/lib/files';
 import { extractCv } from '@/lib/cv-extract';
+import { loadRates, type Rates } from './fees';
 import { pushToWorkspace } from '@/lib/push-server';
 import { sendTemplateToLead, firstNameOf } from '@/lib/send-template';
 import { CALL_TIMEOUT_MS, type RunContext } from '@/lib/automation/run-context';
@@ -178,6 +179,8 @@ interface Run {
   learned?: string;
   /** The day's Claude bill is close to its limit: read shorter chats (lib/ai/cost.ts). */
   saver?: boolean;
+  /** Today's rupee rates, read once per run and only when a chat is being answered. */
+  rates?: Promise<Rates>;
   /** Dollars spent on Claude in this run. */
   spend: number;
 }
@@ -294,7 +297,7 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
   const [msgRes, leadRes, suppRes] = await Promise.all([
     admin.from('relay_messages').select(MSG_COLS).eq('conversation_id', conv.id).order('created_at', { ascending: false }).limit(60),
     conv.lead_id
-      ? admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source, tags, created_by').eq('id', conv.lead_id).maybeSingle()
+      ? admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source, tags, created_by, profile_received, cv_path').eq('id', conv.lead_id).maybeSingle()
       : Promise.resolve({ data: null, error: null }),
     admin.from('relay_suppressions').select('id').eq('workspace_id', ws).eq('phone_e164', conv.phone_e164).limit(1),
   ]);
@@ -354,13 +357,14 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
     await handOver(run, conv, state, name, `The assistant could not work out a reply after ${MAX_ATTEMPTS} tries (${state.claim?.error || 'no detail'}).`);
     return settle(null, '');
   }
-  const [files, slots, meetings] = await Promise.all([
+  const [files, slots, meetings, rates] = await Promise.all([
     // Once their profile is assessed, a CV or photo they sent earlier is not read in full on every reply.
     readFiles(admin, messages, assessedAt(state)),
     deps.freeSlots(admin, run.config.bookingSlug, conv.phone_e164, now),
     meetingsFor(admin, ws, { leadId: conv.lead_id, phoneE164: conv.phone_e164, email: lead?.email ?? null }),
+    (run.rates ??= loadRates(admin, durable, ws, now)),
   ]);
-  const chat: ChatContext = { now, phoneE164: conv.phone_e164, lead, state, messages, files, slots, meetings, australia, learned: run.learned, callCheck, lean: run.saver };
+  const chat: ChatContext = { now, phoneE164: conv.phone_e164, lead, state, messages, files, slots, meetings, australia, learned: run.learned, callCheck, lean: run.saver, rates };
 
   const timeoutMs = Math.min(THINK_TIMEOUT_MS, AI_BUDGET.hardStopMs - 4_000 - run.ctx.elapsedMs());
   if (timeoutMs < 6_000) return;                       // not enough of this run left; the next one takes it
@@ -521,7 +525,7 @@ async function carryOut(
 
   let lead = known?.lead ?? null;
   if (!known && conv.lead_id) {
-    const { data } = await admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source, tags, created_by').eq('id', conv.lead_id).maybeSingle();
+    const { data } = await admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source, tags, created_by, profile_received, cv_path').eq('id', conv.lead_id).maybeSingle();
     lead = (data as LeadFacts | null) ?? null;
   }
   const name = nameOf(lead, conv.phone_e164);

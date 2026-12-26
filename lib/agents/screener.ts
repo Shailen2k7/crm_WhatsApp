@@ -5,17 +5,26 @@
 // people with no CV, no LinkedIn and no verdict (Kamal Thakur, 21 Dec: "None of
 // these", wanted a sponsored job). Charlotte checks every such booking:
 //
+// Since 26 Dec 2026 (Shailen: "we will cancel the call if the person does not
+// give the CV or LinkedIn. Why are we not following this?") she checks EVERY
+// call, also the ones James and Riya book. Before, theirs were skipped, so
+// someone who only wrote "Call me" had a call with nothing known about them.
+//
 //   1. ASK      right after the booking, if we have no CV and no LinkedIn:
 //               "sc1" asks for their LinkedIn profile (required to keep the
-//               call). James, when they reply, asks for at least their
-//               industry, job role and years of experience if they have none.
+//               call). When James booked it he has already asked in the chat,
+//               so sc1 is not sent on top. James, when they reply, asks for at
+//               least their industry, job role and years of experience.
 //   2. REMIND   6 hours before the call and again 3 hours before (Shailen, 23
-//               Dec 2026), still nothing: "sc2" both times. A 6-hour reminder
-//               that would fall in the night goes at 8pm the evening before.
-//   3. DECIDE   2 hours before the call, Claude reads the form, the booking
+//               Dec 2026), unless a CV, a LinkedIn link or their job details
+//               came: "sc2" both times. "Ok", "sure" or a question about the
+//               time does not stop the reminders. A 6-hour reminder that would
+//               fall in the night goes at 8pm the evening before.
+//   3. DECIDE   2 hours before the call. With a CV, LinkedIn or an assessment
+//               the call stays. Otherwise Claude reads the form, the booking
 //               note and the chat, with the campaign (GTV, Innovator Founder
 //               or Australian PR):
-//                 keep         LinkedIn, a CV, or clear job details
+//                 keep         clear job details
 //                 cancel       nothing about their work; rated not eligible;
 //                              only wants a sponsored job; another visa
 //                 ask Shailen  anything unclear (Needs Shailen on the Team page)
@@ -23,9 +32,11 @@
 //               the calendar updates), sends "sc3" and an
 //               email from the CRM with the same words.
 //
-// NEVER TOUCHED: rated eligible or highly eligible; an Australia lead James assessed as a fit; spotlight; any comment by
-// the team on the lead; booked by James or Riya; anyone who already had a call
-// with Shailen; won / invoice sent; calls booked before the switch went on.
+// ASKED, NEVER CANCELLED: rated eligible or highly eligible, an Australia lead
+// James assessed as a fit, spotlight. With a comment by the team: never cancelled
+// by her, she asks Shailen.
+// NOT TOUCHED AT ALL: added by hand; paying clients; anyone who already had a
+// call with Shailen; won / invoice sent; calls booked before the switch went on.
 //
 // Switch: relay_automations "agent_screener". OFF = shadow mode: it works out
 // what it would do and shows it on the Team page, but sends and cancels nothing.
@@ -35,18 +46,28 @@ import { AUS_FIT_TAGS } from '@/lib/aus/facts';
 import { RULE, DAY, HOUR, ms, short, istHour, askClaude, log, type Admin, type AgentsStore, type AgentRule } from './common';
 import { sendTemplateToLead, firstNameOf } from '@/lib/send-template';
 import { cancelMeetingSigned } from '@/lib/ai/booking';
+import { isClient, loadClients } from '@/lib/clients';
+import { isProfileAsk, LINKEDIN_LINK_RE } from '@/lib/ai/brain';
+import { readableBody } from '@/lib/readable';
 import type { RunContext } from '@/lib/automation/run-context';
 
 export const SCREEN_TEMPLATES = { ask: 'sc1', remind: 'sc2', cancel: 'sc3' } as const;
 const REMIND_BEFORE = 6 * HOUR;
 const REMIND2_BEFORE = 3 * HOUR;
 const DECIDE_BEFORE = 2 * HOUR;
-/** A reply that shares nothing about their work: they are still reminded. */
-const ACK_RE = /^\W*(ok(ay)?|sure|yes|yeah|ya|no|hi|hello|hey|thanks?|thank you|noted|fine|done|great|will (do|share|send)[\w\s]{0,30}|i('ll| will) (share|send)[\w\s]{0,30}|(sure|ok(ay)?|yes)[, ]+(i('ll| will)|will|thanks?|thank you|sir)[\w\s]{0,30})?\W*$/i;
+/** A team note that only says we are waiting for something ("Waiting for resume"): it tells us nothing about the person. */
+export const CHASING_NOTE_RE = /^(still )?(waiting|awaiting|asked|requested|need|needs|pending|no|not|didn'?t|did not|yet to)\b.{0,30}\b(resume|cv|linked ?in|profile|response|respond(ing|ed)?|reply|replied|answer(ed|ing)?|pick(ed|ing)?( up)?)\W*$/i;
+/** Too close to the call to cancel it. */
+const TOO_LATE = 20 * 60_000;
+/** James books first and writes a few seconds later: his own ask is waited for before sc1. */
+const JAMES_WRITES = 4 * 60_000;
+/** They said something about their work: the reminders stop, and the decision reads it. */
+const WORK_RE = /\b(\d+\s*\+?\s*(years?|yrs?)|experience|i('?m| am) an?\b|(work(ing)?|employed) (as|in|at|with|for)|engineer|developer|programmer|manager|architect|analyst|consultant|scientist|researcher|professor|lecturer|teacher|doctor|nurse|pharmacist|dentist|physio\w*|designer|artist|film\w*|musician|founder|director|head of|cto|ceo|electrician|plumber|carpenter|accountant|b\.?\s?tech|m\.?\s?tech|b\.e\b|mba|mca|bca|ph\.?d|m\.?sc|b\.?sc|degree)\b/i;
+const FORM_RE = /filled (in|out) your form/i;
+export const saysTheirWork = (body: string | null): boolean => !FORM_RE.test(body || '') && WORK_RE.test(body || '');
 const LOOK_AHEAD = 14 * DAY;
 const POSITIVE = new Set(['eligible', 'highly_eligible']);
 const PROTECTED_STAGES = new Set(['won', 'invoice_sent']);
-const LINKEDIN_RE = /linkedin\.com\/(in|pub)\//i;
 const CLAUDE_PER_RUN = 2;
 
 export type ScreenDecision = 'keep' | 'cancel' | 'ask_shailen';
@@ -69,7 +90,7 @@ type Lead = {
   eligibility: string | null; is_spotlight: boolean | null; profile_text: string | null; profile_received: boolean | null; cv_path: string | null;
   industry: string | null; intake: Record<string, unknown> | null; last_note_author_id: string | null; created_by: string | null;
 };
-type Msg = { conversation_id: string; direction: 'in' | 'out'; body: string | null; media_type: string | null; template_name: string | null; sent_by: string | null; created_at: string };
+type Msg = { conversation_id: string; direction: 'in' | 'out'; status: string | null; template_values: unknown; body: string | null; media_type: string | null; template_name: string | null; sent_by: string | null; created_at: string };
 
 /** Which campaign they came from: decides the words in the messages and the rules Claude applies. */
 export function campaignOf(lead: Pick<Lead, 'tags' | 'visa_type'>, inbound: string[]): { key: 'gtv' | 'ifv' | 'australia'; label: string } {
@@ -123,10 +144,11 @@ export async function runScreener(opts: {
   if (!meetings.length) return out;
   const leadIds = [...new Set(meetings.map((m) => m.lead_id!))];
 
-  const [leadsRes, convRes, notesRes, pastRes, riyaRes, stopRes] = await Promise.all([
+  const [clients, leadsRes, convRes, notesRes, pastRes, riyaRes, stopRes] = await Promise.all([
+    loadClients(admin, ws),
     admin.from('leads').select('id, full_name, stage, visa_type, tags, retired_at, eligibility, is_spotlight, profile_text, profile_received, cv_path, industry, intake, last_note_author_id, created_by').in('id', leadIds),
     admin.from('relay_conversations').select('id, lead_id, phone_e164, last_message_at').eq('workspace_id', ws).in('lead_id', leadIds),
-    admin.from('notes').select('lead_id').in('lead_id', leadIds).not('author_id', 'is', null).limit(1000),
+    admin.from('notes').select('lead_id, body').in('lead_id', leadIds).not('author_id', 'is', null).limit(1000),
     admin.from('meetings').select('lead_id').in('lead_id', leadIds).eq('status', 'completed').limit(1000),
     admin.from('ai_calls').select('meeting_id').in('meeting_id', meetings.map((m) => m.id)).limit(1000),
     admin.from('relay_suppressions').select('phone_e164').eq('workspace_id', ws).limit(5000),
@@ -136,7 +158,8 @@ export async function runScreener(opts: {
   for (const c of (convRes.data || []) as { id: string; lead_id: string; phone_e164: string; last_message_at: string | null }[]) {
     const p = convByLead.get(c.lead_id); if (!p || ms(c.last_message_at) > ms(p.last_message_at)) convByLead.set(c.lead_id, c);
   }
-  const teamNote = new Set(((notesRes.data || []) as { lead_id: string }[]).map((n) => n.lead_id));
+  if (notesRes.error || pastRes.error) throw new Error(`screener notes: ${(notesRes.error || pastRes.error)!.message}`);   // never decide without them
+  const teamNote = new Set(((notesRes.data || []) as { lead_id: string; body: string | null }[]).filter((n) => !CHASING_NOTE_RE.test((n.body || '').trim())).map((n) => n.lead_id));
   const hadCall = new Set(((pastRes.data || []) as { lead_id: string }[]).map((n) => n.lead_id));
   const byRiya = new Set(((riyaRes.data || []) as { meeting_id: string }[]).map((n) => n.meeting_id));
   const stopped = new Set(((stopRes.data || []) as { phone_e164: string }[]).map((s) => s.phone_e164));
@@ -144,11 +167,15 @@ export async function runScreener(opts: {
   // Their chat: what they wrote, files they sent, and our screener messages.
   const convIds = [...convByLead.values()].map((c) => c.id);
   const msgs: Msg[] = [];
-  for (let i = 0; i < convIds.length; i += 100) {
-    const { data } = await admin.from('relay_messages').select('conversation_id, direction, body, media_type, template_name, sent_by, created_at')
-      .in('conversation_id', convIds.slice(i, i + 100)).eq('is_internal', false).neq('status', 'failed')
-      .order('created_at', { ascending: true }).limit(3000);
-    msgs.push(...((data || []) as Msg[]));
+  // Newest first, a few chats per read: the database returns 1,000 rows at most, and the latest message matters most.
+  const groups: string[][] = [];
+  for (let i = 0; i < convIds.length; i += 10) groups.push(convIds.slice(i, i + 10));
+  const reads = await Promise.all(groups.map((ids) => admin.from('relay_messages').select('conversation_id, direction, status, template_values, body, media_type, template_name, sent_by, created_at')
+    .in('conversation_id', ids).eq('is_internal', false).neq('status', 'failed')
+    .order('created_at', { ascending: false }).limit(1000)));
+  for (const r of reads) {
+    if (r.error) throw new Error(`screener chats: ${r.error.message}`);           // never decide on a chat we could not read
+    msgs.push(...((r.data || []) as Msg[]).reverse());
   }
   const chatOf = new Map<string, Msg[]>();
   for (const m of msgs) { if (!chatOf.has(m.conversation_id)) chatOf.set(m.conversation_id, []); chatOf.get(m.conversation_id)!.push(m); }
@@ -159,12 +186,16 @@ export async function runScreener(opts: {
     if (!ctx.hasTime()) break;
     const lead = leadById.get(m.lead_id!);
     if (!lead || lead.retired_at) continue;
-    // Never touched.
-    if (POSITIVE.has(lead.eligibility || '') || lead.is_spotlight || lead.created_by || (lead.tags || []).some((t) => AUS_FIT_TAGS.includes(t)) || teamNote.has(lead.id) || lead.last_note_author_id
-      || hadCall.has(lead.id) || byRiya.has(m.id) || /booked on whatsapp/i.test(m.notes || '') || PROTECTED_STAGES.has(lead.stage || '')) {
+    // Never touched: added by hand, a paying client, or Shailen has spoken with them already.
+    if (lead.created_by || hadCall.has(lead.id) || PROTECTED_STAGES.has(lead.stage || '') || isClient(clients, lead.id, convByLead.get(lead.id)?.phone_e164)) {
       if (screen[m.id] && !screen[m.id].cancelled) delete screen[m.id];
       continue;
     }
+    // Asked for their CV or LinkedIn like everyone else, but the call always stays.
+    const assessed = POSITIVE.has(lead.eligibility || '') || !!lead.is_spotlight || (lead.tags || []).some((t) => AUS_FIT_TAGS.includes(t));
+    const teamKnows = teamNote.has(lead.id);
+    const byJames = /booked on whatsapp/i.test(m.notes || '');
+    const byUs = byJames || byRiya.has(m.id) || /booked by the ai caller/i.test(m.notes || '');
     out.checked += 1;
     const conv = convByLead.get(lead.id) || null;
     const chat = conv ? chatOf.get(conv.id) || [] : [];
@@ -177,7 +208,7 @@ export async function runScreener(opts: {
     if (e.decided && e.decided.shadow === !live) { if (e.decided.decision === 'keep') out.kept += 1; continue; }
 
     const hasCv = !!(lead.profile_text || lead.profile_received || lead.cv_path) || inbound.some((x) => x.media_type === 'document');
-    const hasLinkedIn = inbound.some((x) => LINKEDIN_RE.test(x.body || ''));
+    const hasLinkedIn = inbound.some((x) => LINKEDIN_LINK_RE.test(x.body || ''));
     const startMs = ms(m.starts_at);
     const bookedMs = ms(m.created_at);
     const canSend = live && !!conv && !stopped.has(conv.phone_e164);
@@ -195,13 +226,20 @@ export async function runScreener(opts: {
     };
 
     const nowIso = new Date(now).toISOString();
+    const haveProfile = hasCv || hasLinkedIn;
+    // Nothing to check: we have their profile, and we booked the call or know the person.
+    if (haveProfile && (byUs || assessed || teamKnows)) { if (screen[m.id] && !e.decided) delete screen[m.id]; continue; }
+    // James asked in the chat when he booked it: that is the first ask, sc1 is not sent as well.
+    const jamesAsk = chat.find((x) => isProfileAsk(x as Parameters<typeof isProfileAsk>[0]) && !x.template_name && ms(x.created_at) >= bookedMs - 10 * 60_000);
+    if (live && !haveProfile && !e.asked && !e.askFailed && jamesAsk) e.asked = jamesAsk.created_at;
+    if (byJames && !e.asked && !haveProfile && now - bookedMs < JAMES_WRITES) continue;
     const askedAt = ms(live ? e.asked : e.shadowAsk);
     const tried = live ? !!(e.asked || e.askFailed) : !!e.shadowAsk;
     const reminded = live ? !!e.reminded : !!e.shadowRemind;
     const reminded2 = live ? !!e.reminded2 : !!e.shadowRemind2;
 
     // 1. ASK: no CV and no LinkedIn. Right after a booking at any hour (they are on their phone), otherwise 9am–9pm.
-    if (!hasCv && !hasLinkedIn && !tried && now < decideAt(startMs, bookedMs) && (now - bookedMs < 20 * 60_000 || (hour >= 9 && hour < 21))) {
+    if (!haveProfile && !tried && now < decideAt(startMs, bookedMs) && (now - bookedMs < 20 * 60_000 || (hour >= 9 && hour < 21))) {
       if (!live) e.shadowAsk = nowIso;
       else if (await send(`${RULE.screener}_ask:${m.id}`, SCREEN_TEMPLATES.ask)) {
         e.asked = nowIso; out.asked += 1;
@@ -211,9 +249,9 @@ export async function runScreener(opts: {
     }
 
     // 2. REMIND: 6 hours before and again 3 hours before, while they have shared nothing about their work.
-    const repliedSinceAsk = askedAt > 0 && inbound.some((x) => ms(x.created_at) > askedAt && !ACK_RE.test((x.body || '').trim()));
+    const repliedSinceAsk = askedAt > 0 && inbound.some((x) => (x.media_type === 'image' && ms(x.created_at) > askedAt) || saysTheirWork(x.body)) || saysTheirWork(m.notes);
     const lastNudge = Math.max(askedAt, ms(live ? e.reminded : e.shadowRemind));
-    if (!hasCv && !hasLinkedIn && askedAt > 0 && !reminded && !repliedSinceAsk && now >= remindAt(startMs) && now < Math.min(startMs - REMIND2_BEFORE, decideAt(startMs, bookedMs))
+    if (!haveProfile && askedAt > 0 && !reminded && !repliedSinceAsk && now >= remindAt(startMs) && now < Math.min(startMs - REMIND2_BEFORE, decideAt(startMs, bookedMs))
       && now - askedAt >= 2 * HOUR && hour >= 9 && hour < 21) {
       if (!live) e.shadowRemind = nowIso;
       else if (await send(`${RULE.screener}_remind:${m.id}`, SCREEN_TEMPLATES.remind)) {
@@ -223,7 +261,7 @@ export async function runScreener(opts: {
       continue;
     }
 
-    if (!hasCv && !hasLinkedIn && askedAt > 0 && !reminded2 && !repliedSinceAsk && now >= startMs - REMIND2_BEFORE && now < decideAt(startMs, bookedMs)
+    if (!haveProfile && askedAt > 0 && !reminded2 && !repliedSinceAsk && now >= startMs - REMIND2_BEFORE && now < decideAt(startMs, bookedMs)
       && now - lastNudge >= HOUR && hour >= 8 && hour < 21) {
       if (!live) e.shadowRemind2 = nowIso;
       else if (await send(`${RULE.screener}_remind2:${m.id}`, SCREEN_TEMPLATES.remind)) {
@@ -235,10 +273,15 @@ export async function runScreener(opts: {
 
     // 3. DECIDE, 2 hours before the call.
     if (now < decideAt(startMs, bookedMs)) continue;
+    if (assessed || startMs - now < TOO_LATE) {
+      e.decided = { at: nowIso, decision: 'keep', reason: assessed ? 'Already assessed as a fit; the call stays, still no CV or LinkedIn.' : 'Too close to the call to cancel it.', shadow: !live };
+      out.kept += 1;
+      continue;
+    }
     if (claudeLeft <= 0 || ctx.elapsedMs() > 12_000) continue;
     claudeLeft -= 1;
     // Asked = one of our messages really went (a refused one is not counted).
-    const reached = live ? chat.some((x) => x.direction === 'out' && (x.template_name === SCREEN_TEMPLATES.ask || x.template_name === SCREEN_TEMPLATES.remind) && ms(x.created_at) >= bookedMs) : askedAt > 0;
+    const reached = live ? chat.some((x) => x.direction === 'out' && x.status !== 'failed' && (x.template_name === SCREEN_TEMPLATES.ask || x.template_name === SCREEN_TEMPLATES.remind || x === jamesAsk) && ms(x.created_at) >= bookedMs - 10 * 60_000) : askedAt > 0;
     let verdict: { decision: ScreenDecision; reason: string };
     try {
       verdict = await askClaude<{ decision: ScreenDecision; reason: string }>(store, now, {
@@ -251,6 +294,8 @@ export async function runScreener(opts: {
     let decision = verdict.decision;
     if (decision === 'cancel' && !reached && !hasCv && !hasLinkedIn && lead.eligibility !== 'not_eligible' && !/sponsor|student|visitor|spouse|family|work permit|job offer/i.test(verdict.reason)) decision = 'ask_shailen';
     if (decision === 'cancel' && !canSend && live) decision = 'ask_shailen';
+    if (decision === 'cancel' && !haveProfile && lead.eligibility !== 'not_eligible' && inbound.some((x) => x.media_type === 'image')) decision = 'ask_shailen';   // it may be a photo of their CV
+    if (decision === 'cancel' && teamKnows) decision = 'ask_shailen';                     // somebody on the team has written about them
     e.decided = { at: nowIso, decision, reason: short(verdict.reason, 220), shadow: !live };
 
     if (decision === 'keep') { out.kept += 1; continue; }
@@ -286,14 +331,14 @@ export async function runScreener(opts: {
 
 export function briefOf(a: { lead: Lead; meeting: Meeting; camp: { key: string; label: string }; hasCv: boolean; hasLinkedIn: boolean; asked: boolean; chat: Msg[]; now: number }): string {
   const intake = a.lead.intake ? Object.entries(a.lead.intake).map(([k, v]) => `${k}: ${short(String(v), 80)}`).join('; ') : 'none';
-  const lines = a.chat.slice(-30).map((x) => `${x.direction === 'in' ? 'Customer' : x.sent_by ? 'Team' : 'Us (automatic)'}${x.template_name ? ` [template ${x.template_name}]` : ''}: ${short(x.body || (x.media_type ? `[${x.media_type}]` : ''), 300)}`);
+  const lines = a.chat.slice(-30).map((x) => `${x.direction === 'in' ? 'Customer' : x.sent_by ? 'Team' : 'Us (automatic)'}${x.template_name ? ` [template ${x.template_name}]` : ''}: ${short(readableBody(x.body) || (x.media_type ? `[${x.media_type}]` : ''), 300)}`);
   return [
     `Campaign: ${a.camp.label}.`,
     `Form answers: ${intake}. Field: ${a.lead.industry || 'not given'}.`,
     `Rating in the CRM: ${a.lead.eligibility || 'none'}.`,
     ...(campaignOf(a.lead, []).key === 'australia' ? [`Australia check: ${(a.lead.tags || []).find((t) => t.startsWith('aus_')) || 'not assessed yet'}.`] : []),
     `CV on file: ${a.hasCv ? 'yes' : 'no'}. LinkedIn link in the chat: ${a.hasLinkedIn ? 'yes' : 'no'}.`,
-    `We asked them for their LinkedIn before the call: ${a.asked ? 'yes' : 'no'}.`,
+    `We asked them for their CV or LinkedIn before the call: ${a.asked ? 'yes' : 'no'}.`,
     `Note they typed when booking: ${short(a.meeting.notes, 300) || 'none'}.`,
     `Call: ${Math.round((ms(a.meeting.starts_at) - a.now) / 60_000)} minutes from now.`,
     'Chat (oldest first, last 30):',

@@ -8,6 +8,9 @@
 // =============================================================================
 import { SAVER_MODEL, SAVER_QUICK } from './cost';
 import { isManualLead } from '@/lib/manual-leads';
+import { readableBody } from '@/lib/readable';
+import { CLIENT_LEAD_STAGES } from '@/lib/clients';
+import { FEE_TOKEN_RE, FULL_FEE_RE, feeMessage, wantsRupees, withRupees, type Rates } from './fees';
 import Anthropic from '@anthropic-ai/sdk';
 import { ALLOWED_LINK_HOSTS, PLAYBOOK } from './playbook';
 import type { MeetingLite, SlotList } from './booking';
@@ -40,6 +43,8 @@ export interface LeadFacts {
   tags?: string[] | null;
   /** Set when the team added them by hand (lib/manual-leads.ts). */
   created_by?: string | null;
+  /** What the CRM has of their profile: 'cv', 'linkedin' or 'both', and a stored file. */
+  profile_received?: string | null; cv_path?: string | null;
 }
 
 export interface ChatFile {
@@ -64,6 +69,8 @@ export interface ChatContext {
   callCheck?: boolean;
   /** Today's Claude money is nearly used: only the last 30 messages are read (lib/ai/cost.ts). */
   lean?: boolean;
+  /** Today's rupee rates (lib/ai/fees.ts). Without them amounts stay in £ and AUD. */
+  rates?: Rates | null;
 }
 
 /** A clock time ("2:45", "4 pm", "at 6"): they have said when they can talk. */
@@ -157,6 +164,26 @@ function ausOf(raw: unknown): NonNullable<Decision['aus']> {
   return { route, guide, reason: typeof o.aus_reason === 'string' ? o.aus_reason.trim().slice(0, 300) : '' };
 }
 
+// ---- have we got anything about them? (Shailen, 26 Dec 2026) ---------------------
+/** A LinkedIn profile, in any of the forms people paste it. */
+export const LINKEDIN_LINK_RE = /linkedin\.com\/(in|pub|mwlite|profile|comm|share|feed)\b|lnkd\.in\//i;
+const ASKED_RE = /\b(cv|resume|résumé|linked\s?in)\b/i, ASKING_RE = /\b(shar(e|ing)|send(ing)?|provide|attach|need(ed)?|drop)\b/i;
+/** One of our messages that asks for their CV or LinkedIn. */
+export const isProfileAsk = (m: Pick<ChatMessage, 'direction' | 'body' | 'status'>): boolean =>
+  m.direction === 'out' && m.status !== 'failed' && ASKED_RE.test(m.body || '') && ASKING_RE.test(m.body || '');
+/** have: a CV or LinkedIn is on file or in the chat. known: they were assessed already, from what they typed. */
+export function profileState(ctx: Pick<ChatContext, 'lead' | 'state' | 'messages'>): { have: boolean; known: boolean; photo: boolean; askedAt: string | null } {
+  const { lead, messages, state } = ctx;
+  const known = ['eligible', 'highly_eligible', 'not_eligible'].includes(lead?.eligibility || '') || !!state.verdict || !!state.ausRoute || !!verdictInThread(messages);
+  // Many send their CV or LinkedIn as a photo. Once assessed after one, we have it.
+  const photo = messages.some((m) => m.direction === 'in' && m.media_type === 'image');
+  const have = !!lead?.profile_received || !!lead?.cv_path || (photo && known)
+    || messages.some((m) => m.direction === 'in' && (m.media_type === 'document' || LINKEDIN_LINK_RE.test(m.body || '')));
+  return { have, known, photo, askedAt: [...messages].reverse().find(isProfileAsk)?.created_at ?? null };
+}
+/** Asked this recently: a reply is not made to ask again. */
+const ASK_AGAIN_MS = 6 * 3_600_000;
+
 const IST = 'Asia/Kolkata';
 const stamp = (iso: string) => new Intl.DateTimeFormat('en-GB', {
   timeZone: IST, day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true,
@@ -204,7 +231,7 @@ function transcript(messages: ChatMessage[]): string {
     const who = m.direction === 'in' ? 'CUSTOMER'
       : isAiMessage(m) ? 'YOU'
         : m.sent_by ? 'TEAMMATE' : 'AUTOMATED MESSAGE';
-    const body = [(m.body || '').trim().slice(0, 1500), describeMedia(m)].filter(Boolean).join(' ');
+    const body = [readableBody(m.body).trim().slice(0, 1500), describeMedia(m)].filter(Boolean).join(' ');
     const failed = m.direction === 'out' && m.status === 'failed' ? ' (this message failed and never reached them)' : '';
     lines.push(`[${stamp(m.created_at)}] ${who}: ${body || '[empty message]'}${failed}`);
   });
@@ -218,6 +245,7 @@ export function buildPrompt(ctx: ChatContext): Anthropic.Beta.BetaContentBlockPa
   const missed = meetings.filter((m) => m.status === 'no_show');
   const emailInChat = ctx.messages.filter((m) => m.direction === 'in').map((m) => (m.body || '').match(/[\w.+-]+@[\w-]+\.[\w.-]+/)?.[0]).filter(Boolean).pop();
   const already = verdictInThread(ctx.messages);
+  const profile = profileState(ctx);
 
   const facts = [
     `Now: ${stamp(new Date(ctx.now).toISOString())} IST, ${new Intl.DateTimeFormat('en-GB', { timeZone: IST, weekday: 'long' }).format(new Date(ctx.now))}.`,
@@ -234,11 +262,11 @@ export function buildPrompt(ctx: ChatContext): Anthropic.Beta.BetaContentBlockPa
     (() => { const q = quickAnswer(ctx.messages); return q.askedAt ? `Quick profile questions (qq1) sent ${stamp(q.askedAt)}: ${q.answered ? 'they answered (see the chat), so their answer is their profile' : 'no answer yet'}.` : ''; })(),
     `Booking link already sent: ${ctx.messages.some((m) => m.direction === 'out' && /crm\.migrizo\.com\/book/.test(m.body || '')) ? 'yes' : 'no'}.`,
     `Call booked: ${upcoming.length ? upcoming.map((m) => describeSlot(m.starts_at, ctx.phoneE164)).join('; ') : 'none'}.`,
-    // Charlotte's rule (Shailen, 21 Dec 2026): a booked call needs their profile first.
-    upcoming.length && !isManualLead(lead) && !['eligible', 'highly_eligible'].includes(lead?.eligibility || '') && !already && !ctx.files.length
-      && !ctx.messages.some((m) => m.direction === 'in' && /linkedin\.com\/(in|pub)\//i.test(m.body || ''))
-      ? 'Their booked call needs their profile first (Shailen\'s rule): their LinkedIn profile is required to keep the call. If they cannot share LinkedIn or a CV, ask their industry, current job role and years of experience; that is enough. Never cancel or move the call yourself: the team decides 3 hours before the call.'
+    // Shailen, 21 and 26 Dec 2026: keep asking while we have neither; a booked call needs it.
+    !profile.have && !isManualLead(lead) && !held.length && lead?.eligibility !== 'not_eligible' && !CLIENT_LEAD_STAGES.includes(lead?.stage || '')
+      ? `NO CV OR LINKEDIN YET: we have neither from them. ${profile.known ? 'They were assessed only from what they typed.' : 'We know nothing certain about their work.'} Last asked: ${profile.askedAt ? stamp(profile.askedAt) : 'never'}. Follow step 1b.${profile.photo ? ' They sent a photo: if it shows their CV or LinkedIn, that is enough, do not ask again.' : ''}${upcoming.length ? ' Their booked call needs it: ask for it now. If they have neither, their industry, current role and years of experience are enough. Never cancel or move the call yourself: the team decides 2 hours before the call.' : ''}`
       : '',
+    `Full fee message already sent: ${ctx.messages.some((m) => m.direction === 'out' && m.status !== 'failed' && FULL_FEE_RE.test(m.body || '')) ? 'yes' : 'no'}.`,
     `Calls already held: ${held.length ? held.map((m) => describeSlot(m.starts_at, ctx.phoneE164)).join('; ') : 'none'}.`,
     missed.length ? `Calls they missed: ${missed.map((m) => describeSlot(m.starts_at, ctx.phoneE164)).join('; ')}.` : '',
     state.slotTaken ? `${describeSlot(state.slotTaken, ctx.phoneE164)} was taken by someone else a moment ago: tell them, and offer the two free times nearest to it.` : '',
@@ -442,10 +470,19 @@ export function checkDecision(d: Decision, ctx: ChatContext): Checked {
   if (d.action === 'handoff') return handoff(d.handoff_reason.trim() || d.note.trim() || 'The assistant was not sure how to answer.');
   if (d.action === 'wait') return { kind: 'wait', note: d.note.trim() || 'No reply needed.' };
 
-  const messages = d.messages.map(tidy).filter(Boolean);
+  const drafts = d.messages.map(tidy).filter(Boolean);
+  if (drafts.some((m) => m.length > 1400)) return handoff('The assistant drafted an unusually long message.');
+  // The complete fee message in place of its token, and rupees next to every other amount (Shailen, 26 Dec 2026).
+  const rates = ctx.rates && wantsRupees(ctx.phoneE164, ctx.messages.filter((m) => m.direction === 'in').map((m) => m.body)) ? ctx.rates : null;
+  const messages = drafts.map((m) => {
+    const token = m.match(FEE_TOKEN_RE);
+    const full = token ? feeMessage(token[1], rates, ctx.now) : null;
+    // Its own message: a line written around the token would break the text.
+    if (token && full) return full;
+    return rates ? withRupees(m, rates) : m;
+  });
   if (messages.length > 3) return handoff('The assistant wanted to send more than three messages at once.');
   for (const m of messages) {
-    if (m.length > 1400) return handoff('The assistant drafted an unusually long message.');
     if (GIVEAWAY.test(m)) return handoff('The draft reply talked about being a bot or AI.');
     const link = badLink(m);
     if (link) return handoff(`The draft reply contained a link that is not on the approved list (${link.slice(0, 60)}).`);
@@ -460,9 +497,20 @@ export function checkDecision(d: Decision, ctx: ChatContext): Checked {
     `Thank you${first ? `, ${first}` : ''}. Shailen would like to go through your profile with you on a free call. What day and time suits you?`,
     'A verdict here would be a guess or was already given: offered a profile-review call instead.');
 
+  // Nothing from them yet: the ask never depends on Claude remembering it.
+  const profile = profileState(ctx);
+  const held = ctx.meetings.some((m) => m.status === 'completed');
+  const mayAsk = !profile.have && !profile.photo && !held && !CLIENT_LEAD_STAGES.includes(ctx.lead?.stage || '') && !isManualLead(ctx.lead) && ctx.lead?.eligibility !== 'not_eligible' && !d.stop_chasing;
+  const asksAlready = messages.some((m) => ASKED_RE.test(m) || /\b(share|send|attach|upload) (it|them|that|the file|your (file|profile|details))\b/i.test(m));
+
   if (d.action === 'reply') {
     if (!messages.length) return { kind: 'wait', note: note || 'No reply needed.' };
     if (messages.some((m) => m.includes('{{MEET_LINK}}'))) return handoff('The draft reply referred to a meeting link without a booking.');
+    const recent = profile.askedAt && ctx.now - new Date(profile.askedAt).getTime() < ASK_AGAIN_MS;
+    if (mayAsk && !profile.known && !recent && !asksAlready && !alert && !ctx.callCheck && messages.length < 3
+      && !messages.some((m) => /\b(qualification|occupation|profession|job role|current role|experience)\b[^.]*\?/i.test(m))) {
+      messages.push('Could you also share your CV or LinkedIn profile here, so we can check your eligibility?');
+    }
     return { kind: 'reply', messages, note, alert };
   }
 
@@ -485,7 +533,7 @@ export function checkDecision(d: Decision, ctx: ChatContext): Checked {
       || ctx.messages.filter((m) => m.direction === 'in' && !/filled (in|out) your form/i.test(m.body || '')).map((m) => m.body || '').join(' ').length > (other ? 40 : 100);
     if (!hasProfile && !NO_CV_VERDICTS.includes(d.verdict)) {
       if (isManualLead(ctx.lead)) return reviewCall();                         // added by hand: never asked for a CV
-      return instead(`Could you please share ${other ? `your ${other}'s` : 'your'} updated CV here${first ? `, ${first}` : ''}? A PDF works best, or a short summary of ${other ? 'their' : 'your'} current role, field, years of experience and qualifications.`,
+      return instead(`Could you please share ${other ? `your ${other}'s` : 'your'} updated CV here${first ? `, ${first}` : ''}? PDF or Word is fine, or a short summary of ${other ? 'their' : 'your'} current role, field, years of experience and qualifications.`,
         'No CV or written profile yet: asked for it instead of a verdict.');
     }
     if (messages.length > 1) return handoff('The assistant wrote more than one extra line for a verdict.');
@@ -511,6 +559,12 @@ export function checkDecision(d: Decision, ctx: ChatContext): Checked {
     if (!messages.length) return handoff('The assistant booked a call but wrote no confirmation.');
     const upcoming = ctx.meetings.filter((m) => m.status === 'upcoming' && new Date(m.starts_at).getTime() > ctx.now);
     if (upcoming.length > 1) return handoff('This person has more than one upcoming call; a human should sort it out.');
+    // A call is never confirmed without asking for their profile (Shailen, 26 Dec 2026: someone was booked who had only written "Call me").
+    if (mayAsk && !asksAlready && messages.length < 3) {
+      messages.push(profile.known
+        ? 'Please also share your CV (PDF or Word) or LinkedIn profile here before the call, so Shailen can prepare.'
+        : 'Please share your CV (PDF or Word) or LinkedIn profile here before the call. We need it to keep your slot.');
+    }
     return { kind: 'book', slot, email, reschedule: upcoming.length === 1, messages, note, alert };
   }
 

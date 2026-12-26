@@ -13,6 +13,7 @@ import { AiChatPill } from './ai-panel';
 import { OwnerTag } from './team-panel';
 import { initialsOf, avatarTint, formatPhone } from '@/lib/phone';
 import type { Contact } from '@/lib/contacts';
+import { readableBody } from '@/lib/readable';
 import { windowState, formatWindow } from '@/lib/wa-window';
 import { ecosystemStateFrom, ECOSYSTEM_CODE } from '@/lib/automation/ecosystem';
 import type { RelayMessage, QuickReply, RelayTemplate } from '@/lib/messages';
@@ -1177,7 +1178,7 @@ const Bubble = memo(function Bubble({ message: m, isAdmin, animate, onDelete, on
                   placeholder, so old history reads sensibly too. */}
               {/^\[template:\s*(.+)\]$/.test(m.body)
                 ? `Template “${m.body.replace(/^\[template:\s*/, '').replace(/\]$/, '')}”`
-                : m.body}
+                : readableBody(m.body)}
             </div>
           )}
 
@@ -1235,7 +1236,7 @@ const Bubble = memo(function Bubble({ message: m, isAdmin, animate, onDelete, on
             } as React.CSSProperties}
           >
             <button
-              onClick={() => { navigator.clipboard?.writeText(m.body || ''); setMenu(false); }}
+              onClick={() => { navigator.clipboard?.writeText(readableBody(m.body)); setMenu(false); }}
               disabled={!m.body}
               style={menuItem}
             >

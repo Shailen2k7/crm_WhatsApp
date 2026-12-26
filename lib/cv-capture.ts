@@ -9,7 +9,7 @@
 // person WhatsApped from a different number than the one on their form.
 //
 // THE JUDGEMENT, in order:
-//   1. Can we read it at all? Photos, old .doc files, scans and garbled PDFs
+//   1. Can we read it at all? Photos, scans and garbled PDFs
 //      cannot be turned into text — recorded 'unreadable' so a human opens it.
 //   2. Is it a CV? The score from cv-extract decides:
 //        ≥ 0.6  confident — saved automatically
@@ -28,7 +28,7 @@
 // in here, or the message is retried and duplicated.
 // =============================================================================
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { extractCv, kindOf, type Extracted } from '@/lib/cv-extract';
+import { extractCv, kindOf, sniffKind, type Extracted } from '@/lib/cv-extract';
 
 /** Unattended threshold. */
 const AUTO_CV_THRESHOLD = 0.6;
@@ -80,11 +80,9 @@ function looksGarbled(text: string): boolean {
 }
 
 /** Why a file could not be read, in words a person understands. */
-function unreadableReason(filename: string, mime: string | null): string {
+function unreadableReason(mime: string | null): string {
   const m = (mime || '').toLowerCase();
-  const f = filename.toLowerCase();
   if (m.startsWith('image/')) return 'photo sent as a file — no text to read';
-  if (m === 'application/msword' || f.endsWith('.doc')) return 'old Word (.doc) format — cannot be read';
   return `unsupported file type (${mime || 'unknown'})`;
 }
 
@@ -199,9 +197,9 @@ export async function captureCvFromDocument(
     const convInfo = { lead_id: (conv?.lead_id as string | null) ?? null, phone_e164: (conv?.phone_e164 as string | null) ?? null };
 
     // ---- 1. can it be read? ------------------------------------------------
-    if (kindOf(opts.filename, opts.mime) === 'unsupported') {
+    if (kindOf(opts.filename, opts.mime) === 'unsupported' && !sniffKind(opts.buf)) {
       const who = await resolveLead(admin, opts.workspaceId, convInfo, opts.conversationId, null);
-      const reason = unreadableReason(opts.filename, opts.mime);
+      const reason = unreadableReason(opts.mime);
       await record({ status: 'unreadable', reason, leadId: who.leadId, method: who.method, phone: convInfo.phone_e164 });
       return { captured: false, status: 'unreadable', reason };
     }
@@ -218,7 +216,7 @@ export async function captureCvFromDocument(
 
     if (x.rawBytes < 300 || x.text.trim().length < 300) {
       const who = await resolveLead(admin, opts.workspaceId, convInfo, opts.conversationId, null);
-      const reason = 'scanned or image-only PDF — no text inside';
+      const reason = 'scanned or image-only file — no text inside';
       await record({ status: 'unreadable', reason, leadId: who.leadId, method: who.method, phone: convInfo.phone_e164, score: 0 });
       return { captured: false, status: 'unreadable', reason };
     }

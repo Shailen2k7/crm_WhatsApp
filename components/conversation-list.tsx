@@ -6,6 +6,7 @@ import { Search, X, Check, CheckCheck, Star, Clock, AlertCircle } from 'lucide-r
 import { getStageMeta, getVisaMeta } from '@/lib/types';
 import { initialsOf, avatarTint, formatPhone, matchKey } from '@/lib/phone';
 import type { Contact } from '@/lib/contacts';
+import { readableBody } from '@/lib/readable';
 
 type Filter = 'all' | 'unread' | 'hot' | 'cold' | 'spotlight' | 'won' | 'notcrm';
 
@@ -49,7 +50,7 @@ function RowTicks({ status }: { status: string | null }) {
 /** A readable list preview: a paperclip for media, the text otherwise. */
 function previewText(p: string | null): string {
   if (!p || p === '[media]') return '📎 Attachment';
-  return p;
+  return readableBody(p);
 }
 
 function ago(iso: string | null): string {
