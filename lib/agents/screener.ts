@@ -32,7 +32,8 @@
 //               the calendar updates), sends "sc3" and an
 //               email from the CRM with the same words.
 //
-// ASKED, NEVER CANCELLED: rated eligible or highly eligible, an Australia lead
+// ASKED, NEVER CANCELLED: rated eligible or highly eligible by the team, James or a
+// verdict in the chat (not a rating copied from the ad form, 28 Dec 2026), an Australia lead
 // James assessed as a fit, spotlight. With a comment by the team: never cancelled
 // by her, she asks Shailen.
 // NOT TOUCHED AT ALL: added by hand; paying clients; anyone who already had a
@@ -67,6 +68,16 @@ const FORM_RE = /filled (in|out) your form/i;
 export const saysTheirWork = (body: string | null): boolean => !FORM_RE.test(body || '') && WORK_RE.test(body || '');
 const LOOK_AHEAD = 14 * DAY;
 const POSITIVE = new Set(['eligible', 'highly_eligible']);
+/**
+ * Who really looked at the person: the team, James from their CV, or a verdict sent in the chat.
+ * "rule" and "derived" only copy what they ticked on the ad form (28 Dec 2026: an appliance
+ * technician who had ticked "tech" was kept as "already assessed").
+ */
+const CHECKED_SOURCES = new Set(['manual', 'ai', 'whatsapp']);
+export const ratedFromFormOnly = (l: { eligibility: string | null; eligibility_source: string | null }): boolean =>
+  POSITIVE.has(l.eligibility || '') && !CHECKED_SOURCES.has(l.eligibility_source || '');
+/** We wrote to them that they were assessed as eligible (also when Meta did not deliver it): somebody did check, whatever the source field says. */
+export const TOLD_ELIGIBLE_RE = /assessed as (highly )?eligible for|eligible to explore the uk innovator founder/i;
 const PROTECTED_STAGES = new Set(['won', 'invoice_sent']);
 const CLAUDE_PER_RUN = 2;
 
@@ -87,7 +98,7 @@ export interface ScreenEntry {
 type Meeting = { id: string; lead_id: string | null; starts_at: string; status: string; notes: string | null; client_name: string | null; created_at: string; source: string | null; workspace_id: string; manage_token: string | null };
 type Lead = {
   id: string; full_name: string | null; stage: string | null; visa_type: string | null; tags: string[] | null; retired_at: string | null;
-  eligibility: string | null; is_spotlight: boolean | null; profile_text: string | null; profile_received: boolean | null; cv_path: string | null;
+  eligibility: string | null; eligibility_source: string | null; is_spotlight: boolean | null; profile_text: string | null; profile_received: boolean | null; cv_path: string | null;
   industry: string | null; intake: Record<string, unknown> | null; last_note_author_id: string | null; created_by: string | null;
 };
 type Msg = { conversation_id: string; direction: 'in' | 'out'; status: string | null; template_values: unknown; body: string | null; media_type: string | null; template_name: string | null; sent_by: string | null; created_at: string };
@@ -146,7 +157,7 @@ export async function runScreener(opts: {
 
   const [clients, leadsRes, convRes, notesRes, pastRes, riyaRes, stopRes] = await Promise.all([
     loadClients(admin, ws),
-    admin.from('leads').select('id, full_name, stage, visa_type, tags, retired_at, eligibility, is_spotlight, profile_text, profile_received, cv_path, industry, intake, last_note_author_id, created_by').in('id', leadIds),
+    admin.from('leads').select('id, full_name, stage, visa_type, tags, retired_at, eligibility, eligibility_source, is_spotlight, profile_text, profile_received, cv_path, industry, intake, last_note_author_id, created_by').in('id', leadIds),
     admin.from('relay_conversations').select('id, lead_id, phone_e164, last_message_at').eq('workspace_id', ws).in('lead_id', leadIds),
     admin.from('notes').select('lead_id, body').in('lead_id', leadIds).not('author_id', 'is', null).limit(1000),
     admin.from('meetings').select('lead_id').in('lead_id', leadIds).eq('status', 'completed').limit(1000),
@@ -180,6 +191,17 @@ export async function runScreener(opts: {
   const chatOf = new Map<string, Msg[]>();
   for (const m of msgs) { if (!chatOf.has(m.conversation_id)) chatOf.set(m.conversation_id, []); chatOf.get(m.conversation_id)!.push(m); }
 
+  // Rated from the ad form only: did anybody tell them they are eligible? Read on its own, with undelivered messages.
+  const toldEligible = new Set<string>();
+  const unsure = [...leadById.values()].filter(ratedFromFormOnly).map((l) => convByLead.get(l.id)?.id).filter((id): id is string => !!id);
+  if (unsure.length) {
+    const { data: told, error: toldErr } = await admin.from('relay_messages').select('conversation_id, body')
+      .in('conversation_id', unsure).eq('direction', 'out').eq('is_internal', false).ilike('body', '%eligible%')
+      .or('body.ilike.*assessed as*,body.ilike.*innovator founder*').order('created_at', { ascending: false }).limit(1000);
+    if (toldErr) throw new Error(`screener verdicts: ${toldErr.message}`);                 // never decide without them
+    for (const x of (told || []) as { conversation_id: string; body: string | null }[]) if (TOLD_ELIGIBLE_RE.test(x.body || '')) toldEligible.add(x.conversation_id);
+  }
+
   let claudeLeft = CLAUDE_PER_RUN;
   const hour = istHour(now);
   for (const m of meetings.sort((a, b) => ms(a.starts_at) - ms(b.starts_at))) {
@@ -191,14 +213,16 @@ export async function runScreener(opts: {
       if (screen[m.id] && !screen[m.id].cancelled) delete screen[m.id];
       continue;
     }
-    // Asked for their CV or LinkedIn like everyone else, but the call always stays.
-    const assessed = POSITIVE.has(lead.eligibility || '') || !!lead.is_spotlight || (lead.tags || []).some((t) => AUS_FIT_TAGS.includes(t));
+    // Asked for their CV or LinkedIn like everyone else, but the call always stays. A rating that only
+    // copies the ad form does not count: those calls are decided like any other.
+    const conv = convByLead.get(lead.id) || null;
+    const chat = conv ? chatOf.get(conv.id) || [] : [];
+    const formOnly = ratedFromFormOnly(lead) && !(conv && toldEligible.has(conv.id));
+    const assessed = (POSITIVE.has(lead.eligibility || '') && !formOnly) || !!lead.is_spotlight || (lead.tags || []).some((t) => AUS_FIT_TAGS.includes(t));
     const teamKnows = teamNote.has(lead.id);
     const byJames = /booked on whatsapp/i.test(m.notes || '');
     const byUs = byJames || byRiya.has(m.id) || /booked by the ai caller/i.test(m.notes || '');
     out.checked += 1;
-    const conv = convByLead.get(lead.id) || null;
-    const chat = conv ? chatOf.get(conv.id) || [] : [];
     const inbound = chat.filter((x) => x.direction === 'in');
     const camp = campaignOf(lead, inbound.map((x) => x.body || ''));
     const name = lead.full_name || m.client_name || 'there';
@@ -335,7 +359,7 @@ export function briefOf(a: { lead: Lead; meeting: Meeting; camp: { key: string; 
   return [
     `Campaign: ${a.camp.label}.`,
     `Form answers: ${intake}. Field: ${a.lead.industry || 'not given'}.`,
-    `Rating in the CRM: ${a.lead.eligibility || 'none'}.`,
+    `Rating in the CRM: ${ratedFromFormOnly(a.lead) ? 'none (only the field they ticked on the ad form)' : a.lead.eligibility || 'none'}.`,
     ...(campaignOf(a.lead, []).key === 'australia' ? [`Australia check: ${(a.lead.tags || []).find((t) => t.startsWith('aus_')) || 'not assessed yet'}.`] : []),
     `CV on file: ${a.hasCv ? 'yes' : 'no'}. LinkedIn link in the chat: ${a.hasLinkedIn ? 'yes' : 'no'}.`,
     `We asked them for their CV or LinkedIn before the call: ${a.asked ? 'yes' : 'no'}.`,
@@ -357,6 +381,7 @@ keep: they shared a LinkedIn link or CV, or wrote clear details of their work in
 cancel, only in these cases:
 - They gave nothing about their work (no LinkedIn, no CV, no job role) although we asked before the call. The field they ticked on the ad form does not count as work details: if they never replied with their job, cancel.
 - The CRM rating is not_eligible and nothing new since suggests otherwise.
+- They told us their work and it clearly fits none of the routes above, for example appliance or vehicle repair, driving, security, cleaning, delivery, shop or restaurant work, with no tech, research, arts or business side. What they ticked on the ad form never outweighs what they wrote themselves. If the work is on the Australian PR list (for example an electrician or an engineer) while they booked for another route, choose ask_shailen.
 - They clearly want a job with visa sponsorship, a work permit or job offer, or another visa (student, visitor, family, spouse, skilled worker), not the routes above.
 ask_shailen: anything unclear, mixed or unusual.
 
