@@ -211,6 +211,46 @@ export function verdictInThread(messages: ChatMessage[]): string | null {
   return null;
 }
 
+/** Creative work, which Migrizo takes for GTV: worth a second look even after a "not from tech" answer. */
+const ARTS_RE = /\b(film\w*|cinema\w*|musician|singer|music (producer|composer|director)|actor|actress|photograph\w*|fashion|theatre|dancer|choreograph\w*|painter|sculpt\w*|artist|screenwriter|novelist|video editor)\b/i;
+/** A message that offers, arranges or asks a time for a call. */
+export const CALL_OFFER_RE = /\bcalls?\b|\b(what|which) (day|time|date|slot)\b|\bshall i book\b|\bconsultation\b|\b(can|shall|let'?s|let us) (we )?connect\b|\b(speak|talk|connect|meet)(ing)? with shailen\b|\bshailen (will|would|can) (personally )?(review|go through|check|look)/i;
+/** The close for someone who keeps asking after a not-eligible answer. Sent once. */
+export const NO_ROUTE_CLOSE = 'Your profile does not fit the routes we handle right now, so we cannot take it forward. Wishing you all the best.';
+
+/**
+ * NO CALL FOR SOMEONE TOLD "NOT ELIGIBLE" WITH NO OTHER ROUTE (Shailen, 28 Dec 2026: James said
+ * not eligible, the customer insisted, and James booked them with Shailen). Checked in code, by
+ * James before every reply and booking, and by Charlotte on every call in the calendar.
+ * A person can always overrule it: the team rates them eligible, moves them to Hot, adds them by
+ * hand, types about a call in the chat, or Shailen has spoken with them. Australia, the Innovator
+ * Founder Visa and creative work are routes of their own.
+ */
+export function noCallAllowed(a: {
+  lead: Pick<LeadFacts, 'stage' | 'eligibility' | 'visa_type' | 'tags' | 'created_by'> | null;
+  state: Pick<AiState, 'verdict' | 'verdictAt' | 'others' | 'ausRoute'>;
+  messages: Pick<ChatMessage, 'direction' | 'body' | 'created_at' | 'template_name' | 'template_values' | 'sent_by' | 'status'>[];
+  held: boolean; australia?: boolean;
+}): boolean {
+  const { lead, state, messages } = a;
+  if (a.held || a.australia || state.ausRoute || isManualLead(lead)) return false;
+  if (['eligible', 'highly_eligible'].includes(lead?.eligibility || '') || /ifv|innovator/i.test(lead?.visa_type || '')) return false;
+  if ((lead?.tags || []).includes('australia') || ['hot', ...CLIENT_LEAD_STAGES].includes((lead?.stage || '').toLowerCase())) return false;
+  const others = Object.values(state.others || {});
+  if (others.some((o) => ['gtv', 'gtv_high', 'ifv'].includes(o.verdict))) return false;                  // the call is for that person
+  const told = [...messages].reverse().find((m) => m.direction === 'out' && /your current profile is not eligible for the uk global talent/i.test(m.body || '') && !/innovator founder/i.test(m.body || ''));
+  const own = state.verdict === 'not_plain' || (!!told && !state.verdict);
+  const relative = !state.verdict && !told && others.length > 0 && others.every((o) => o.verdict === 'not_plain') && lead?.eligibility === 'not_eligible';
+  if (!own && !relative) return false;
+  const latest = verdictInThread(messages as ChatMessage[]);
+  if (own && latest && !/^not eligible.*not from tech/.test(latest)) return false;                        // a later message changed it
+  const since = Date.parse(told?.created_at || state.verdictAt || others.map((o) => o.at).sort().pop() || '') || 0;
+  const after = messages.filter((m) => Date.parse(m.created_at) > since && m.status !== 'failed');
+  return !after.some((m) => (m.direction === 'in'
+    ? ARTS_RE.test(m.body || '')
+    : (!!m.sent_by && /austral/i.test(m.body || '')) || (!!m.sent_by && !isAiMessage(m) && !m.template_name && CALL_OFFER_RE.test(m.body || ''))));
+}
+
 function describeMedia(m: ChatMessage): string {
   if (!m.media_type) return '';
   const name = m.media_name ? ` "${m.media_name}"` : '';
@@ -257,6 +297,8 @@ export function buildPrompt(ctx: ChatContext): Anthropic.Beta.BetaContentBlockPa
     isManualLead(lead) ? 'ADDED BY HAND: the team put this person in the CRM themselves and already knows them. Never ask them for a CV, resume, LinkedIn or a profile summary, whatever the journey below says (Shailen\'s rule, 22 Dec 2026). Answer what they ask and offer the free call with Shailen; if they ask whether they qualify and there is no verdict, say Shailen will go through it with them on the call. If they send a CV on their own, assess it as usual.' : '',
     `Email on file: ${lead?.email || emailInChat || ''}`,
     `Verdict already given in this chat: ${already || 'none yet'}.`,
+    noCallAllowed({ lead, state, messages: ctx.messages, held: held.length > 0, australia: ctx.australia })
+      ? 'NO CALL: they were told they are not eligible and no other route fits. Never offer, arrange or book a call with Shailen, whatever they say now. Follow step 4b-2.' : '',
     ...Object.entries(state.others || {}).map(([who, v]) => `Verdict already given for their ${who}: ${v.verdict}.`),
     ctx.callCheck ? 'CALL CHECK ONLY: a teammate has already answered their last message. Follow "When a teammate has already replied" in your instructions: "book", one short "reply" about the call time, or "wait".' : '',
     (() => { const q = quickAnswer(ctx.messages); return q.askedAt ? `Quick profile questions (qq1) sent ${stamp(q.askedAt)}: ${q.answered ? 'they answered (see the chat), so their answer is their profile' : 'no answer yet'}.` : ''; })(),
@@ -493,7 +535,14 @@ export function checkDecision(d: Decision, ctx: ChatContext): Checked {
   // A safe reply in place of a hand-over, so the customer is never left waiting (Shailen, 14 Dec 2026).
   const first = firstName(ctx.lead?.full_name);
   const instead = (text: string, why: string): Checked => ({ kind: 'reply', messages: [text], note: `${why} ${note}`.trim().slice(0, 300), alert });
-  const reviewCall = () => instead(
+  // Told not eligible, nothing else to offer: never a call, whatever Claude decided (Shailen, 28 Dec 2026).
+  const noCall = noCallAllowed({ lead: ctx.lead, state: ctx.state, messages: ctx.messages, held: ctx.meetings.some((m) => m.status === 'completed'), australia: ctx.australia });
+  const close = (): Checked => ctx.callCheck || ctx.messages.some((m) => m.direction === 'out' && m.status !== 'failed' && /so we cannot take it forward/i.test(m.body || ''))
+    ? { kind: 'wait', note: 'Told not eligible, and the chat was closed politely: no call.' }
+    : { kind: 'reply', messages: [`Thank you for explaining${first ? `, ${first}` : ''}. ${NO_ROUTE_CLOSE}`], note: `Told not eligible before: closed politely, no call offered. ${note}`.trim().slice(0, 300) };
+  if (noCall && d.action === 'book') return close();
+  if (noCall && d.action === 'reply' && messages.some((m) => CALL_OFFER_RE.test(m) && !/austral/i.test(m))) return close();
+  const reviewCall = () => noCall ? close() : instead(
     `Thank you${first ? `, ${first}` : ''}. Shailen would like to go through your profile with you on a free call. What day and time suits you?`,
     'A verdict here would be a guess or was already given: offered a profile-review call instead.');
 

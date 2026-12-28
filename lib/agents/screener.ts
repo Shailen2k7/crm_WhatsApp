@@ -32,6 +32,10 @@
 //               the calendar updates), sends "sc3" and an
 //               email from the CRM with the same words.
 //
+// CANCELLED AT ONCE (28 Dec 2026): someone told "not eligible" on WhatsApp with no other route
+// (noCallAllowed in lib/ai/brain.ts), whoever booked the call, CV or not. They get one kind line
+// in the open chat and a plain email; never sc3, which invites them to book again.
+//
 // ASKED, NEVER CANCELLED: rated eligible or highly eligible by the team, James or a
 // verdict in the chat (not a rating copied from the ad form, 28 Dec 2026), an Australia lead
 // James assessed as a fit, spotlight. With a comment by the team: never cancelled
@@ -46,9 +50,11 @@
 import { AUS_FIT_TAGS } from '@/lib/aus/facts';
 import { RULE, DAY, HOUR, ms, short, istHour, askClaude, log, type Admin, type AgentsStore, type AgentRule } from './common';
 import { sendTemplateToLead, firstNameOf } from '@/lib/send-template';
-import { cancelMeetingSigned } from '@/lib/ai/booking';
+import { cancelMeetingByStaff, cancelMeetingSigned } from '@/lib/ai/booking';
+import { loadState } from '@/lib/ai/store';
+import { sendNudge } from '@/lib/aus/nudge';
 import { isClient, loadClients } from '@/lib/clients';
-import { isProfileAsk, LINKEDIN_LINK_RE } from '@/lib/ai/brain';
+import { isProfileAsk, LINKEDIN_LINK_RE, noCallAllowed, NO_ROUTE_CLOSE } from '@/lib/ai/brain';
 import { readableBody } from '@/lib/readable';
 import type { RunContext } from '@/lib/automation/run-context';
 
@@ -250,6 +256,32 @@ export async function runScreener(opts: {
     };
 
     const nowIso = new Date(now).toISOString();
+    // Told not eligible with no other route: this call should not exist, whoever booked it.
+    if (lead.eligibility === 'not_eligible' && conv && !lead.is_spotlight && camp.key !== 'australia' && startMs - now >= TOO_LATE
+      && noCallAllowed({ lead, state: await loadState(admin, ws, conv.id), messages: chat as Parameters<typeof noCallAllowed>[0]['messages'], held: false })) {
+      const reason = 'Told not eligible on WhatsApp, and no other route fits.';
+      if (teamKnows) {
+        e.decided = { at: nowIso, decision: 'ask_shailen', reason, shadow: !live }; out.toShailen += 1;
+        if (live && !store.todo.some((t) => t.meetingId === m.id && t.by === 'charlotte')) {
+          store.todo.push({ leadId: lead.id, conv: conv.id, name, what: `${reason} The team wrote a note about them, so the call was not cancelled. Keep it, or cancel it in the CRM.`, due: m.starts_at, meetingId: m.id, at: nowIso, by: 'charlotte' });
+        }
+        continue;
+      }
+      if (!live) { e.decided = { at: nowIso, decision: 'cancel', reason, shadow: true }; continue; }
+      if (m.manage_token) {
+        if (hour < 8 || hour >= 21) continue;                                              // not in the night: the next morning run does it
+        const c = await cancelMeetingByStaff({ token: m.manage_token, offer: false });
+        if (!c.ok) { out.skipped.push(`${name}: the call could not be cancelled (${c.reason || 'no answer'}), trying again`); continue; }
+        e.decided = { at: nowIso, decision: 'cancel', reason, shadow: false };
+        e.cancelled = nowIso; out.cancelled += 1;
+        // The chat is open for 24 hours after their last message; later the email alone tells them.
+        const heard = Math.max(0, ...inbound.map((x) => ms(x.created_at)));
+        const told = now - heard < 23 * HOUR && !stopped.has(conv.phone_e164)
+          ? (await sendNudge(admin, durable, ctx, { ws, leadId: lead.id, conv: conv.id, phone: conv.phone_e164, key: `${RULE.screener}_nofit:${m.id}`, detail: 'call cancelled: not eligible', text: `Hi ${firstNameOf(name)}, we have cancelled your call. ${NO_ROUTE_CLOSE}` })).sent : false;
+        log(store, { agent: 'screener', name, conv: conv.id, leadId: lead.id, note: `Cancelled the call: ${reason}${told ? ' (told on WhatsApp)' : ''}` }, now);
+        continue;
+      }
+    }
     const haveProfile = hasCv || hasLinkedIn;
     // Nothing to check: we have their profile, and we booked the call or know the person.
     if (haveProfile && (byUs || assessed || teamKnows)) { if (screen[m.id] && !e.decided) delete screen[m.id]; continue; }
