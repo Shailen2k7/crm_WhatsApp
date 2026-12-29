@@ -24,7 +24,7 @@
 // =============================================================================
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { sendMedia, sendText, mediaTypeFrom } from '@/lib/interakt';
-import { RELAY_BUCKET } from '@/lib/files';
+import { MAX_UPLOAD_BYTES, RELAY_BUCKET } from '@/lib/files';
 import { extractCv } from '@/lib/cv-extract';
 import { loadRates, type Rates } from './fees';
 import { pushToWorkspace } from '@/lib/push-server';
@@ -38,7 +38,7 @@ import {
 import { harrietAsks, QUALIFY_GAP_MS, QUALIFY_MAX_AGE_MS, QUALIFY_MIN_AGE_MS } from './harriet';
 import {
   checkDecision, gotAusOpen, isAiMessage, isAustraliaChat, keepWarm, think as realThink, QUALIFY_TEMPLATES,
-  type ChatContext, type ChatFile, type ChatMessage, type Checked, type LeadFacts, type Thinker,
+  wronglyBlamesFile, type ChatContext, type ChatFile, type ChatMessage, type Checked, type LeadFacts, type Thinker,
   CLOCK_RE, TIME_HINT_RE, givesClockTime,
 } from './brain';
 import { loadLearned, learnedBlock } from './learned';
@@ -147,7 +147,7 @@ const VERDICT_LABEL: Record<Verdict, string> = {
 };
 
 type Admin = SupabaseClient;
-const MSG_COLS = 'id, direction, body, created_at, template_name, template_values, sent_by, is_internal, status, media_type, media_name, media_mime, media_path, media_size';
+const MSG_COLS = 'id, direction, body, created_at, template_name, template_values, sent_by, is_internal, status, media_type, media_name, media_mime, media_path, media_size, media_url';
 
 interface ConvRow {
   id: string; lead_id: string | null; phone_e164: string;
@@ -359,12 +359,26 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
   }
   const [files, slots, meetings, rates] = await Promise.all([
     // Once their profile is assessed, a CV or photo they sent earlier is not read in full on every reply.
-    readFiles(admin, messages, assessedAt(state)),
+    readFiles(admin, messages, assessedAt(state), conv.lead_id),
     deps.freeSlots(admin, run.config.bookingSlug, conv.phone_e164, now),
     meetingsFor(admin, ws, { leadId: conv.lead_id, phoneE164: conv.phone_e164, email: lead?.email ?? null }),
     (run.rates ??= loadRates(admin, durable, ws, now)),
   ]);
   const chat: ChatContext = { now, phoneE164: conv.phone_e164, lead, state, messages, files, slots, meetings, australia, learned: run.learned, callCheck, lean: run.saver, rates };
+
+  // A file they just sent did not load: that is our side. Try again next minute instead of telling
+  // them it did not open; after three tries the team is told (Shailen, 29 Dec 2026).
+  const lost = files.find((f) => f.lost && now - ms(f.at) < 24 * 3_600_000);
+  if (lost && !callCheck) {
+    console.error('[assistant] file did not load', conv.id, `try ${attempts}`);
+    if (attempts >= MAX_ATTEMPTS) {
+      await handOver(run, conv, state, name, `They sent "${lost.name}" and our system could not load it after ${MAX_ATTEMPTS} tries. Please open it in the chat and reply; do not ask them for it again.`);
+      return settle(null, '');
+    }
+    state.claim = { inboundId: newest.id, attempts, error: 'their file did not load' };
+    await saveState(durable, ws, conv.id, state);
+    return;
+  }
 
   const timeoutMs = Math.min(THINK_TIMEOUT_MS, AI_BUDGET.hardStopMs - 4_000 - run.ctx.elapsedMs());
   if (timeoutMs < 6_000) return;                       // not enough of this run left; the next one takes it
@@ -396,6 +410,14 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
     return;
   }
   idx.problem = null;
+
+  // It says a file did not open although we have it: not sent, thought through again next minute.
+  if (!callCheck && wronglyBlamesFile(thought.decision, files)) {
+    report.errors.push(`${name}: said a file did not open, but we have it`);
+    state.claim = { inboundId: newest.id, attempts, error: 'said a file did not open, but we have it' };
+    await saveState(durable, ws, conv.id, state);
+    return;
+  }
 
   // Fee too high, not interested, not now: no more call-booking chasing, whatever happens next.
   if (thought.decision.stop_chasing && !callCheck && !state.noChase) {
@@ -437,25 +459,70 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
 const assessedAt = (s: AiState): number => Math.max(0, ms(s.verdictAt), ms(s.ausRouteAt), ...Object.values(s.others || {}).map((o) => ms(o.at))) - 60_000;
 /** The start of a CV (who they are now) and its end (their studies) are what later replies need. */
 const SEEN_HEAD = 2000, SEEN_TAIL = 1000;
-export async function readFiles(admin: Admin, messages: ChatMessage[], assessed = 0): Promise<ChatFile[]> {
-  const inbound = messages.filter((m) => m.direction === 'in' && m.media_path).slice(-15);
+/** One try at something, given up after `limit` ms. Null when it fails. */
+async function within<T>(limit: number, fn: () => Promise<T | null>): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try { return await Promise.race([fn(), new Promise<null>((r) => { timer = setTimeout(() => r(null), limit); })]); }
+  catch { return null; }
+  finally { clearTimeout(timer); }
+}
+/** The file's bytes: our copy, then our copy again and WhatsApp's own copy side by side. */
+async function fileBytes(admin: Admin, m: ChatMessage): Promise<Buffer | null> {
+  const ours = async (): Promise<Buffer | null> => {
+    if (!m.media_path) return null;
+    const { data, error } = await admin.storage.from(RELAY_BUCKET).download(m.media_path);
+    if (error || !data) return null;
+    const b = Buffer.from(await data.arrayBuffer());
+    return b.byteLength ? b : null;
+  };
+  const theirs = async (): Promise<Buffer | null> => {
+    if (!m.media_url || !/^https:\/\//i.test(m.media_url) || (m.media_size || 0) > MAX_UPLOAD_BYTES) return null;
+    const res = await fetch(m.media_url, { signal: AbortSignal.timeout(3_000) });
+    if (!res.ok) return null;
+    const b = Buffer.from(await res.arrayBuffer());
+    return b.byteLength ? b : null;
+  };
+  const first = await within(3_000, ours);
+  if (first) return first;
+  const need = async (fn: () => Promise<Buffer | null>) => { const b = await fn(); if (!b) throw new Error('nothing'); return b; };
+  return within(3_000, () => Promise.any([need(ours), need(theirs)]));
+}
+/** The text the app took from this very file when it arrived (lib/cv-capture.ts). */
+async function savedText(admin: Admin, m: ChatMessage, leadId?: string | null): Promise<string | null> {
+  const { data: cap } = await admin.from('relay_cv_captures').select('status, lead_id, extracted_text').eq('message_id', m.id).maybeSingle();
+  if (cap?.extracted_text) return cap.extracted_text as string;
+  const id = (cap?.lead_id as string | null) || leadId;
+  if (cap?.status !== 'saved' || !id) return null;
+  const { data: lead } = await admin.from('leads').select('profile_text, cv_name').eq('id', id).maybeSingle();
+  return lead?.cv_name === m.media_name ? (lead?.profile_text as string | null) || null : null;
+}
+export async function readFiles(admin: Admin, messages: ChatMessage[], assessed = 0, leadId?: string | null): Promise<ChatFile[]> {
+  const inbound = messages.filter((m) => m.direction === 'in' && (m.media_path || m.media_url)).slice(-15);
   const docs = inbound.filter((m) => m.media_type === 'document').slice(-2);
   const images = inbound.filter((m) => m.media_type === 'image').slice(-2);
+  const shown = (name: string, text: string, seen: boolean): ChatFile =>
+    seen && text.length > SEEN_HEAD + SEEN_TAIL + 500 ? { name, seen, text: `${text.slice(0, SEEN_HEAD)}\n[…]\n${text.slice(-SEEN_TAIL)}` } : { name, text };
   const load = async (m: ChatMessage): Promise<ChatFile> => {
     const name = m.media_name || (m.media_type === 'image' ? 'a photo they sent' : 'file');
     const seen = ms(m.created_at) < assessed;
     if (seen && m.media_type === 'image') return { name, seen };
     try {
-      const { data, error } = await admin.storage.from(RELAY_BUCKET).download(m.media_path as string);
-      if (error || !data) return { name };
-      const buf = Buffer.from(await data.arrayBuffer());
-      if (m.media_type === 'image') {
+      const buf = await fileBytes(admin, m);
+      if (!buf) {
+        const text = m.media_type === 'document' ? await within(2_000, () => savedText(admin, m, leadId)) : null;
+        if (text && text.length >= 400) return shown(name, text, seen);
+        if (seen) return { name, seen };
+        // Too big for us to keep: really not readable here. Anything else is our side, for now.
+        return (m.media_size || 0) > MAX_UPLOAD_BYTES ? { name } : { name, lost: true, at: m.created_at };
+      }
+      // A photo of a CV is often sent as a "document": look at it as a photo.
+      if (m.media_type === 'image' || /^image\//i.test(m.media_mime || '')) {
         const mime = (m.media_mime || '').toLowerCase();
         if (!/^image\/(jpeg|png|webp|gif)$/.test(mime) || buf.byteLength > 4_000_000) return { name };
         return { name, imageBase64: buf.toString('base64'), mime };
       }
       const cv = await extractCv(buf, name, m.media_mime).catch(() => null);
-      if (cv && cv.text.length >= 400) return seen && cv.text.length > SEEN_HEAD + SEEN_TAIL + 500 ? { name, seen, text: `${cv.text.slice(0, SEEN_HEAD)}\n[…]\n${cv.text.slice(-SEEN_TAIL)}` } : { name, text: cv.text };
+      if (cv && cv.text.length >= 400) return shown(name, cv.text, seen);
       if (seen) return { name, seen };
       // A scanned or oddly encoded PDF: let the model read the pages themselves.
       const isPdf = (m.media_mime || '').includes('pdf') || /\.pdf$/i.test(name);

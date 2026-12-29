@@ -35,6 +35,7 @@ export interface ChatMessage {
   media_mime: string | null;
   media_path: string | null;
   media_size: number | null;
+  media_url?: string | null;
 }
 
 export interface LeadFacts {
@@ -49,7 +50,10 @@ export interface LeadFacts {
 
 export interface ChatFile {
   /** Read on an earlier reply and already assessed: only a shorter text comes along, or none (26 Dec 2026, cost). */
-  seen?: boolean; name: string; text?: string; pdfBase64?: string; imageBase64?: string; mime?: string }
+  seen?: boolean;
+  /** Our own copy did not load just now. Never the customer's fault: they are not asked to send it again (29 Dec 2026). */
+  lost?: boolean; at?: string;
+  name: string; text?: string; pdfBase64?: string; imageBase64?: string; mime?: string }
 
 export interface ChatContext {
   now: number;
@@ -278,6 +282,24 @@ function transcript(messages: ChatMessage[]): string {
   return lines.join('\n');
 }
 
+// "I couldn't open your file", said about a file (not a link, a video or a voice note).
+const BLAMES_FILE_RE = /\b(couldn.?t|could not|can.?t|cannot|can not|unable to|not able to|did not|didn.?t|isn.?t|is not|not)\s+(be\s+)?(open(ed|ing)?|read(able)?|load(ed|ing)?|view)\b/i;
+const ASKS_AGAIN_RE = /\b(re-?send|(send|share|upload)\b[^.?!]{0,40}\bagain)\b/i;
+const ABOUT_FILE_RE = /\b(file|document|cv|resume|résumé|pdf|attachment|word)\b/i;
+const NOT_A_FILE_RE = /\b(link|links|linkedin|google|drive|url|website|imdb|video|voice|audio|photo|image|picture)\b/i;
+/**
+ * True when the answer tells someone their file did not open although we have every file they
+ * sent (Shailen, 29 Dec 2026: a customer with a perfectly good PDF was asked for it again).
+ * The engine throws such an answer away and thinks again.
+ */
+export function wronglyBlamesFile(d: { messages?: string[] | null }, files: ChatFile[]): boolean {
+  if (!files.length || !files.every((f) => f.seen || f.lost || f.pdfBase64 || f.imageBase64 || (f.text && f.text.length > 200))) return false;
+  return (d.messages || []).some((m) => m.split(/(?<=[.!?])\s+/).some((x, i, all) => {
+    const near = `${x} ${all[i + 1] || ''}`;
+    return !NOT_A_FILE_RE.test(x) && ((BLAMES_FILE_RE.test(x) && ABOUT_FILE_RE.test(near)) || (ASKS_AGAIN_RE.test(x) && ABOUT_FILE_RE.test(x)));
+  }));
+}
+
 export function buildPrompt(ctx: ChatContext): Anthropic.Beta.BetaContentBlockParam[] {
   const { lead, state, meetings, slots } = ctx;
   const upcoming = meetings.filter((m) => m.status === 'upcoming' && new Date(m.starts_at).getTime() > ctx.now - 45 * 60_000);
@@ -334,6 +356,8 @@ export function buildPrompt(ctx: ChatContext): Anthropic.Beta.BetaContentBlockPa
       fileNotes.push(f.seen ? `The start and end of "${f.name}" are above. You read all of it earlier and assessed it, so do not ask for it again.` : `The text of "${f.name}" is above.`);
     } else if (f.seen) {
       fileNotes.push(`You read "${f.name}" earlier in this chat and assessed it. Do not ask for it again.`);
+    } else if (f.lost) {
+      fileNotes.push(`"${f.name}" reached us, but our own system did not load it just now. That is our side, not theirs: never say it could not be opened and never ask them to send it again.`);
     } else {
       fileNotes.push(`The document "${f.name}" could not be read.`);
     }
