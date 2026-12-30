@@ -170,6 +170,8 @@ export async function cancelMeetingByStaff(args: { token: string; offer: boolean
 
 export interface MeetingLite {
   id: string; starts_at: string; status: string; created_at: string; meet_link: string | null; manage_token: string | null;
+  /** When the team cancelled this call without inviting them to book again. */
+  stoppedByTeam?: string;
 }
 
 /** This person's calls: by their lead, their WhatsApp number or their email. */
@@ -189,5 +191,14 @@ export async function meetingsFor(
     if (r!.error) throw new Error(`meetings: ${r!.error.message}`);
     for (const m of (r!.data || []) as MeetingLite[]) seen.set(m.id, m);
   }
-  return [...seen.values()].sort((a, b) => a.starts_at.localeCompare(b.starts_at));
+  const all = [...seen.values()].sort((a, b) => a.starts_at.localeCompare(b.starts_at));
+  // The team cancelled their latest call: James must not book it again on his own (Shailen, 30 Dec 2026).
+  const latest = [...all].sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
+  if (latest?.status === 'cancelled') {
+    const { data, error } = await admin.from('meeting_activity').select('created_at, meta').eq('meeting_id', latest.id).eq('event', 'cancelled').order('created_at', { ascending: false }).limit(1);
+    if (error) throw new Error(`meetings: ${error.message}`);
+    const c = (data || [])[0] as { created_at: string; meta: { by?: string; offer?: boolean } | null } | undefined;
+    if (c?.meta?.by === 'staff' && c.meta.offer === false) latest.stoppedByTeam = c.created_at;
+  }
+  return all;
 }

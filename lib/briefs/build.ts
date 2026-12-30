@@ -14,6 +14,7 @@
 import { readableBody } from '@/lib/readable';
 import Anthropic from '@anthropic-ai/sdk';
 import { SAVER_MODEL, SAVER_QUICK, usd } from '@/lib/ai/cost';
+import { headAndTail } from '@/lib/cv-extract';
 
 export type FitLevel = 'strong' | 'possible' | 'weak' | 'unknown' | 'client';
 export interface BriefRow { label: string; value: string }
@@ -179,7 +180,7 @@ export function recordText(a: { meeting: MeetingRow; lead: LeadRow | null; brief
     `Our own check: ${a.brief.fit.line}.`,
     `Ad form: ${intake || 'nothing'}. Field ticked: ${industryOf(lead?.industry) || 'none'}.`,
     `Typed when booking: ${cut(a.meeting.notes, 400) || 'nothing'}.`,
-    `\nCV or profile:\n${(lead?.profile_text || '').trim().slice(0, 7000) || 'not received'}`,
+    `\nCV or profile:\n${headAndTail((lead?.profile_text || '').trim(), 7000) || 'not received'}`,
     `\nPhone call with our AI caller:\n${cut(a.callSummary, 900) || 'none'}`,
     `\nTeam notes (newest first):\n${a.notes.map((n) => `- ${cut(n.body, 260)}`).join('\n') || 'none'}`,
     `\nWhatsApp chat (oldest first):\n${a.msgs.map(line).filter(Boolean).join('\n') || 'none'}`,

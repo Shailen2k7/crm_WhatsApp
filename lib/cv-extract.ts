@@ -10,7 +10,9 @@ import mammoth from 'mammoth';
 import { extractText, getDocumentProxy } from 'unpdf';
 import WordExtractor from 'word-extractor';
 
-export const PROFILE_CAP_BYTES = 10 * 1024;
+// 32KB, not 10 (Shailen, 29 Dec 2026): a long CV lost its last pages, and with them the degree
+// and the awards. Nearly every CV now fits whole.
+export const PROFILE_CAP_BYTES = 32 * 1024;
 
 export type CvKind = 'pdf' | 'docx' | 'doc' | 'rtf' | 'html' | 'text' | 'unsupported';
 
@@ -253,6 +255,25 @@ function fitLines(text: string, room: number): string {
   return cut.trimEnd();
 }
 
+/** Start and end of a long text: a CV keeps the degree, awards and publications at the end. */
+export function headAndTail(text: string, room: number): string {
+  if (bytes(text) <= room) return text;
+  const gap = '\n[…]\n';
+  const tailRoom = Math.floor(room * 0.35);
+  const head = fitLines(text, room - tailRoom - bytes(gap));
+  const lines = text.slice(head.length).split('\n');
+  let tail = '';
+  while (lines.length) {
+    const line = lines.pop() as string;
+    if (bytes(line) + 1 + bytes(tail) > tailRoom) {
+      if (!tail) tail = Buffer.from(line, 'utf8').subarray(-tailRoom).toString('utf8').replace(/^\uFFFD+/, '');
+      break;
+    }
+    tail = tail ? `${line}\n${tail}` : line;
+  }
+  return `${head}${gap}${tail.trim()}`;
+}
+
 export function condense(text: string, cap = PROFILE_CAP_BYTES): { text: string; condensed: boolean } {
   if (bytes(text) <= cap) return { text, condensed: false };
   const join = (list: { heading: string; body: string[] }[]) => list.map((s) => [s.heading, ...s.body].filter(Boolean).join('\n')).join('\n\n');
@@ -260,7 +281,7 @@ export function condense(text: string, cap = PROFILE_CAP_BYTES): { text: string;
   const whole = join(secs);
   // "Languages" or "References" near the top can take the whole CV with it when nothing after it
   // looks like a heading: then the full text is the safer one to shorten.
-  const base = bytes(whole) >= cap / 2 ? whole : text;
+  const base = bytes(whole) >= bytes(text) * 0.85 ? whole : text;
   if (bytes(base) <= cap) return { text: base, condensed: true };
   const ranked = secs
     .map((s) => ({ s, rank: KEEP_HEADINGS.findIndex((r) => r.test(s.heading)) }))
@@ -272,8 +293,8 @@ export function condense(text: string, cap = PROFILE_CAP_BYTES): { text: string;
   // an empty profile, the customer was told the file could not be read (26 Dec 2026).
   const chosen = bytes(best) >= cap * 0.7 ? best : base;
   if (bytes(chosen) <= cap) return { text: chosen, condensed: true };
-  const note = '\n\n[condensed to fit the 10KB profile cap]';
-  return { text: fitLines(chosen, cap - bytes(note)) + note, condensed: true };
+  const note = '\n\n[long CV: the middle was left out]';
+  return { text: headAndTail(chosen, cap - bytes(note)) + note, condensed: true };
 }
 
 /**

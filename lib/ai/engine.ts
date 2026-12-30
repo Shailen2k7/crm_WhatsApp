@@ -38,14 +38,14 @@ import {
 import { harrietAsks, QUALIFY_GAP_MS, QUALIFY_MAX_AGE_MS, QUALIFY_MIN_AGE_MS } from './harriet';
 import {
   checkDecision, gotAusOpen, isAiMessage, isAustraliaChat, keepWarm, think as realThink, QUALIFY_TEMPLATES,
-  wronglyBlamesFile, type ChatContext, type ChatFile, type ChatMessage, type Checked, type LeadFacts, type Thinker,
+  wronglyBlamesFile, skipsTheCv, type ChatContext, type ChatFile, type ChatMessage, type Checked, type LeadFacts, type Thinker,
   CLOCK_RE, TIME_HINT_RE, givesClockTime,
 } from './brain';
 import { loadLearned, learnedBlock } from './learned';
 import { asksForCv, isManualLead } from '@/lib/manual-leads';
 import { applyAus } from '@/lib/aus/james';
 import { addCost, spentToday, usd, ASSISTANT_SAVER_USD } from './cost';
-import { NOT_ELIGIBLE_MESSAGE, JOB_SEEKER_MESSAGE, JOB_SEEKER_AUS_MESSAGE, DOCTOR_ROUTE_MESSAGE, DENTIST_ROUTE_MESSAGE } from './playbook';
+import { NOT_ELIGIBLE_MESSAGE, AUS_OFFER_MESSAGE, AUS_DOCTOR_LINE, JOB_SEEKER_MESSAGE, JOB_SEEKER_AUS_MESSAGE, DOCTOR_ROUTE_MESSAGE, DENTIST_ROUTE_MESSAGE } from './playbook';
 import { type FollowUpEntry,
   loadConfig, loadIndex, loadState, loadStates, record, saveIndex, saveState,
   type AiConfig, type AiIndex, type AiState, type PlanStep, type Verdict,
@@ -122,6 +122,7 @@ const VERDICT_REPLIES: Record<Verdict, string[]> = {
   ifv: ['ifveligible', 'noneligiblegtv2'],
   // No saved reply: a fixed message from the playbook (VERDICT_FIXED below).
   not_plain: [],
+  not_aus: [],
   doctor: [],
   dentist: [],
   job_seeker: [],
@@ -129,17 +130,22 @@ const VERDICT_REPLIES: Record<Verdict, string[]> = {
 /** Verdicts whose message is fixed in the playbook rather than a saved reply (Shailen, 2 Dec 2026). */
 const VERDICT_FIXED: Partial<Record<Verdict, string>> = {
   not_plain: NOT_ELIGIBLE_MESSAGE,
+  not_aus: AUS_OFFER_MESSAGE,
   doctor: DOCTOR_ROUTE_MESSAGE,
   dentist: DENTIST_ROUTE_MESSAGE,
   job_seeker: JOB_SEEKER_MESSAGE,
 };
 /** The CRM tag on doctors and dentists, so the team can find them (they are not GTV leads). */
 const DOCTOR_TAG = 'doctor-route';
+/** Offered Australian PR after a GTV no: kept out of Junk for a week, then tidied away if they never answer. */
+const AUS_OFFER_TAG = 'aus-offered';
+const AUS_OFFER_KEEP_MS = 7 * 86_400_000;
 const VERDICT_LABEL: Record<Verdict, string> = {
   gtv: 'Eligible for the Global Talent Visa',
   gtv_high: 'Highly eligible for the Global Talent Visa',
   not: 'Not eligible for the Global Talent Visa (Innovator Founder Visa offered)',
   not_plain: 'Not eligible for the Global Talent Visa (not from tech, so no other route offered)',
+  not_aus: 'Not eligible for the Global Talent Visa (Australian PR offered)',
   doctor: 'Doctor: not counted for the Global Talent Visa, PLAB route shared',
   dentist: 'Dentist: not counted for the Global Talent Visa, ORE route shared',
   ifv: 'Eligible to explore the Innovator Founder Visa',
@@ -297,7 +303,7 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
   const [msgRes, leadRes, suppRes] = await Promise.all([
     admin.from('relay_messages').select(MSG_COLS).eq('conversation_id', conv.id).order('created_at', { ascending: false }).limit(60),
     conv.lead_id
-      ? admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source, tags, created_by, profile_received, cv_path').eq('id', conv.lead_id).maybeSingle()
+      ? admin.from('leads').select('id, full_name, stage, visa_type, eligibility, eligibility_source, email, source, tags, created_by, profile_received, cv_path').eq('id', conv.lead_id).maybeSingle()
       : Promise.resolve({ data: null, error: null }),
     admin.from('relay_suppressions').select('id').eq('workspace_id', ws).eq('phone_e164', conv.phone_e164).limit(1),
   ]);
@@ -359,7 +365,7 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
   }
   const [files, slots, meetings, rates] = await Promise.all([
     // Once their profile is assessed, a CV or photo they sent earlier is not read in full on every reply.
-    readFiles(admin, messages, assessedAt(state), conv.lead_id),
+    readFiles(admin, messages, australia && !state.ausRoute ? 0 : assessedAt(state), conv.lead_id),
     deps.freeSlots(admin, run.config.bookingSlug, conv.phone_e164, now),
     meetingsFor(admin, ws, { leadId: conv.lead_id, phoneE164: conv.phone_e164, email: lead?.email ?? null }),
     (run.rates ??= loadRates(admin, durable, ws, now)),
@@ -415,6 +421,18 @@ async function handleChat(run: Run, conv: ConvRow): Promise<void> {
   if (!callCheck && wronglyBlamesFile(thought.decision, files)) {
     report.errors.push(`${name}: said a file did not open, but we have it`);
     state.claim = { inboundId: newest.id, attempts, error: 'said a file did not open, but we have it' };
+    await saveState(durable, ws, conv.id, state);
+    return;
+  }
+
+  // No check, no call: it books or offers a call although their CV has not been judged. Thought through again.
+  if (skipsTheCv(thought.decision, chat)) {
+    report.errors.push(`${name}: wanted a call before judging the CV`);
+    if (callCheck) {
+      await alertTeam(run, conv, state, name, 'A call time was agreed, but their CV has not been checked yet, so it was not booked. Please check the CV, and book the call if they fit.', 'Nothing was sent to the customer.');
+      return settle('waited', 'Call not booked: the CV has not been judged.');
+    }
+    state.claim = { inboundId: newest.id, attempts, error: 'they want a call, and their CV could not be judged' };
     await saveState(durable, ws, conv.id, state);
     return;
   }
@@ -538,23 +556,35 @@ export async function readFiles(admin: Admin, messages: ChatMessage[], assessed 
 async function makePlan(run: Run, checked: Exclude<Checked, { kind: 'handoff' } | { kind: 'wait' }>, lead: LeadFacts | null):
 Promise<{ steps: PlanStep[] } | { error: string }> {
   const text = (body: string): PlanStep => ({ kind: 'text', body, status: 'todo' });
-  if (checked.kind === 'reply') return { steps: checked.messages.map(text) };
+  if (checked.kind === 'reply') {
+    const steps = checked.messages.map((m) => m.replace(/\{\{IFV_PDF\}\}/g, '').trim()).filter(Boolean).map(text);
+    // "Yes, send me the details": the Innovator Founder brochure from the saved reply goes with the answer (30 Dec 2026).
+    if (checked.messages.some((m) => m.includes('{{IFV_PDF}}'))) {
+      const { data } = await run.admin.from('relay_quick_replies').select('attachments').eq('workspace_id', run.ws).eq('shortcut', 'ifveligible').maybeSingle();
+      for (const a of ((data as { attachments: { path: string; name: string; mime: string; size: number }[] | null } | null)?.attachments || []).slice(0, 1)) {
+        steps.push({ kind: 'media', path: a.path, name: a.name, mime: a.mime, size: a.size, status: 'todo' });
+      }
+      if (!steps.length) return { error: 'The Innovator Founder brochure is missing from the saved replies.' };
+    }
+    return { steps };
+  }
   if (checked.kind === 'book') {
-    return { steps: [{ kind: 'book', slot: checked.slot, email: checked.email, reschedule: checked.reschedule, thenTexts: checked.messages, status: 'todo' }] };
+    return { steps: [{ kind: 'book', slot: checked.slot, email: checked.email, reschedule: checked.reschedule, thenTexts: checked.messages.map((m) => m.replace(/\{\{IFV_PDF\}\}/g, '').trim()).filter(Boolean), status: 'todo' }] };
   }
 
   const verdict: Verdict = checked.verdict === 'gtv_eligible' ? 'gtv' : checked.verdict === 'gtv_highly_eligible' ? 'gtv_high'
-    : checked.verdict === 'ifv_eligible' ? 'ifv' : checked.verdict === 'not_eligible' ? 'not_plain'
+    : checked.verdict === 'ifv_eligible' ? 'ifv' : checked.verdict === 'not_eligible' ? 'not_plain' : checked.verdict === 'not_eligible_offer_aus' ? 'not_aus'
       : checked.verdict === 'doctor_plab' ? 'doctor' : checked.verdict === 'dentist_ore' ? 'dentist' : checked.verdict === 'job_seeker' ? 'job_seeker' : 'not';
   const other = checked.other;
-  const fixed = other && verdict === 'not_plain' ? undefined
+  const fixed = other && (verdict === 'not_plain' || verdict === 'not_aus') ? undefined
     : verdict === 'job_seeker' && (lead?.tags || []).includes('australia') ? JOB_SEEKER_AUS_MESSAGE : VERDICT_FIXED[verdict];
   // Someone they asked for, not eligible: only our own line about that person goes.
-  if (other && (verdict === 'not' || verdict === 'not_plain')) {
+  if (other && (verdict === 'not' || verdict === 'not_plain' || verdict === 'not_aus')) {
     return { steps: [...checked.messages.map(text), { kind: 'lead', verdict, reason: checked.note, other, status: 'todo' }] };
   }
   if (fixed) {
     const steps: PlanStep[] = [text(fixed.replace(/\{\{\s*name\s*\}\}/gi, firstNameOf(lead?.full_name)).trim())];
+    if (verdict === 'doctor') steps.push(text(AUS_DOCTOR_LINE));
     for (const m of checked.messages) steps.push(text(m));
     steps.push({ kind: 'lead', verdict, reason: checked.note, other, status: 'todo' });
     return { steps };
@@ -592,7 +622,7 @@ async function carryOut(
 
   let lead = known?.lead ?? null;
   if (!known && conv.lead_id) {
-    const { data } = await admin.from('leads').select('id, full_name, stage, visa_type, eligibility, email, source, tags, created_by, profile_received, cv_path').eq('id', conv.lead_id).maybeSingle();
+    const { data } = await admin.from('leads').select('id, full_name, stage, visa_type, eligibility, eligibility_source, email, source, tags, created_by, profile_received, cv_path').eq('id', conv.lead_id).maybeSingle();
     lead = (data as LeadFacts | null) ?? null;
   }
   const name = nameOf(lead, conv.phone_e164);
@@ -754,6 +784,11 @@ async function carryOut(
           const { data: tagRow } = await durable.from('leads').select('tags').eq('id', lead.id).maybeSingle();
           const tags = ((tagRow as { tags: string[] | null } | null)?.tags || []);
           if (!tags.includes(DOCTOR_TAG)) await durable.from('leads').update({ tags: [...tags, DOCTOR_TAG] }).eq('id', lead.id);
+        }
+        if (v === 'not_aus') {
+          const { data: tagRow } = await durable.from('leads').select('tags').eq('id', lead.id).maybeSingle();
+          const tags = ((tagRow as { tags: string[] | null } | null)?.tags || []);
+          if (!tags.includes(AUS_OFFER_TAG)) await durable.from('leads').update({ tags: [...tags, AUS_OFFER_TAG] }).eq('id', lead.id);
         }
         // Not eligible for GTV: the team moves these leads to Junk (with or without the IFV offer).
         // Only from the early stages; a lead the team is working (hot, won, lost…) keeps its stage.
@@ -919,8 +954,8 @@ const JUNK_SWEEP_MS = 15 * 60_000;
  * anyone with a call coming up, and anyone the team once took back out of Junk.
  */
 export async function pickJunk(admin: Admin, ws: string, now: number): Promise<{ id: string; full_name: string | null; stage: string; aus: boolean }[]> {
-  type L = { id: string; full_name: string | null; stage: string; eligibility: string | null; tags: string[] | null; visa_type: string | null };
-  const cols = 'id, full_name, stage, eligibility, tags, visa_type';
+  type L = { id: string; full_name: string | null; stage: string; eligibility: string | null; eligibility_at: string | null; tags: string[] | null; visa_type: string | null };
+  const cols = 'id, full_name, stage, eligibility, eligibility_at, tags, visa_type';
   const open = ['cold', 'not_responding'];
   const [gtv, aus] = await Promise.all([
     admin.from('leads').select(cols).eq('workspace_id', ws).eq('eligibility', 'not_eligible').in('stage', open).is('retired_at', null).limit(300),
@@ -931,7 +966,8 @@ export async function pickJunk(admin: Admin, ws: string, now: number): Promise<{
   const picks = [...all.values()].filter((l) => {
     const tags = l.tags || [];
     if (tags.includes('aus_not_fit')) return true;
-    return l.eligibility === 'not_eligible' && !tags.includes('australia') && !tags.includes(DOCTOR_TAG) && !/ifv|innovator/i.test(l.visa_type || '');
+    return l.eligibility === 'not_eligible' && !tags.includes('australia') && !tags.includes(DOCTOR_TAG) && !/ifv|innovator/i.test(l.visa_type || '')
+      && !(tags.includes(AUS_OFFER_TAG) && now - ms(l.eligibility_at) < AUS_OFFER_KEEP_MS);
   });
   if (!picks.length) return [];
   const ids = picks.map((l) => l.id);

@@ -15,6 +15,8 @@
 //               call). When James booked it he has already asked in the chat,
 //               so sc1 is not sent on top. James, when they reply, asks for at
 //               least their industry, job role and years of experience.
+//               Since 30 Dec 2026 the decision for a call booked in time is the evening before (8pm),
+//               with the two reminders 6 and 3 hours before that; same-day bookings keep 2 hours.
 //   2. REMIND   6 hours before the call and again 3 hours before (Shailen, 23
 //               Dec 2026), unless a CV, a LinkedIn link or their job details
 //               came: "sc2" both times. "Ok", "sure" or a question about the
@@ -36,6 +38,11 @@
 // (noCallAllowed in lib/ai/brain.ts), whoever booked the call, CV or not. They get one kind line
 // in the open chat and a plain email; never sc3, which invites them to book again.
 //
+// THE CV IS READ (30 Dec 2026): a call James or Riya booked used to stay as soon as a CV was on
+// file, whatever it said (an e-commerce account manager reached Shailen that way). Now, when nobody
+// has judged the person, she reads the CV right after the booking: a clear no-fit is cancelled with
+// one kind line, anything mixed goes to Shailen. If the team wrote that they fit, she only asks.
+//
 // ASKED, NEVER CANCELLED: rated eligible or highly eligible by the team, James or a
 // verdict in the chat (not a rating copied from the ad form, 28 Dec 2026), an Australia lead
 // James assessed as a fit, spotlight. With a comment by the team: never cancelled
@@ -54,8 +61,9 @@ import { cancelMeetingByStaff, cancelMeetingSigned } from '@/lib/ai/booking';
 import { loadState } from '@/lib/ai/store';
 import { sendNudge } from '@/lib/aus/nudge';
 import { isClient, loadClients } from '@/lib/clients';
-import { isProfileAsk, LINKEDIN_LINK_RE, noCallAllowed, NO_ROUTE_CLOSE } from '@/lib/ai/brain';
+import { isProfileAsk, LINKEDIN_LINK_RE, noCallAllowed, verdictInThread, WORK_RE, NO_ROUTE_CLOSE } from '@/lib/ai/brain';
 import { readableBody } from '@/lib/readable';
+import { headAndTail } from '@/lib/cv-extract';
 import type { RunContext } from '@/lib/automation/run-context';
 
 export const SCREEN_TEMPLATES = { ask: 'sc1', remind: 'sc2', cancel: 'sc3' } as const;
@@ -69,7 +77,6 @@ const TOO_LATE = 20 * 60_000;
 /** James books first and writes a few seconds later: his own ask is waited for before sc1. */
 const JAMES_WRITES = 4 * 60_000;
 /** They said something about their work: the reminders stop, and the decision reads it. */
-const WORK_RE = /\b(\d+\s*\+?\s*(years?|yrs?)|experience|i('?m| am) an?\b|(work(ing)?|employed) (as|in|at|with|for)|engineer|developer|programmer|manager|architect|analyst|consultant|scientist|researcher|professor|lecturer|teacher|doctor|nurse|pharmacist|dentist|physio\w*|designer|artist|film\w*|musician|founder|director|head of|cto|ceo|electrician|plumber|carpenter|accountant|b\.?\s?tech|m\.?\s?tech|b\.e\b|mba|mca|bca|ph\.?d|m\.?sc|b\.?sc|degree)\b/i;
 const FORM_RE = /filled (in|out) your form/i;
 export const saysTheirWork = (body: string | null): boolean => !FORM_RE.test(body || '') && WORK_RE.test(body || '');
 const LOOK_AHEAD = 14 * DAY;
@@ -84,6 +91,10 @@ export const ratedFromFormOnly = (l: { eligibility: string | null; eligibility_s
   POSITIVE.has(l.eligibility || '') && !CHECKED_SOURCES.has(l.eligibility_source || '');
 /** We wrote to them that they were assessed as eligible (also when Meta did not deliver it): somebody did check, whatever the source field says. */
 export const TOLD_ELIGIBLE_RE = /assessed as (highly )?eligible for|eligible to explore the uk innovator founder/i;
+/** Someone on the team typed that they fit: she never cancels over that, she asks. */
+const TEAM_SAYS_FIT_RE = /\b(good|great|strong|perfect) (match|fit|profile|candidate)\b|\byou (can|could|may) apply\b|\b(are|is|be|you'?re) (highly )?eligible\b/i;
+const teamSaysFit = (chat: Msg[]): boolean => chat.some((x) => x.direction === 'out' && !!x.sent_by && !x.template_name
+  && (x.template_values as { ai?: boolean } | null)?.ai !== true && TEAM_SAYS_FIT_RE.test(x.body || '') && !/\bnot (a (good|great|strong) |eligible)/i.test(x.body || ''));
 const PROTECTED_STAGES = new Set(['won', 'invoice_sent']);
 const CLAUDE_PER_RUN = 2;
 
@@ -116,16 +127,23 @@ export function campaignOf(lead: Pick<Lead, 'tags' | 'visa_type'>, inbound: stri
   return { key: 'gtv', label: 'UK Global Talent Visa' };
 }
 
-/** When the first reminder is due: 6 hours before; if that is before 9am IST, 8pm the evening before. */
-export function remindAt(startsAt: number): number {
-  const t = startsAt - REMIND_BEFORE;
-  if (istHour(t) >= 9) return t;
-  const IST = 5.5 * HOUR;
-  return Math.floor((t + IST) / DAY) * DAY - IST - 4 * HOUR;
-}
+/** 8pm IST the evening before the call. */
+const eveOf = (startsAt: number): number => { const IST = 5.5 * HOUR; return Math.floor((startsAt + IST) / DAY) * DAY - IST - 4 * HOUR; };
+/** Booked early enough for the evening-before decision (Shailen, 30 Dec 2026: "ask, then cancel early"). */
+const early = (startsAt: number, bookedAt: number): boolean => bookedAt <= eveOf(startsAt) - 4 * HOUR;
 
-/** When the decision is due: 2 hours before, but never less than an hour after a late booking, and at least 45 minutes before the call. */
+/** When the first reminder is due: 6 hours before the decision's evening; for a late booking 6 hours before the call, never in the night. */
+export function remindAt(startsAt: number, bookedAt = startsAt): number {
+  if (early(startsAt, bookedAt)) return eveOf(startsAt) - REMIND_BEFORE;
+  const t = startsAt - REMIND_BEFORE;
+  return istHour(t) >= 9 ? t : eveOf(startsAt);
+}
+/** The second reminder: 3 hours before the same moment. */
+export const remind2At = (startsAt: number, bookedAt: number): number => (early(startsAt, bookedAt) ? eveOf(startsAt) : startsAt) - REMIND2_BEFORE;
+
+/** When the decision is due: 8pm the evening before. For a late booking 2 hours before, but never less than an hour after booking, and at least 45 minutes before the call. */
 export function decideAt(startsAt: number, bookedAt: number): number {
+  if (early(startsAt, bookedAt)) return eveOf(startsAt);
   const d = startsAt - DECIDE_BEFORE;
   if (d >= bookedAt + HOUR) return d;
   return Math.max(bookedAt + 30 * 60_000, Math.min(bookedAt + HOUR, startsAt - 45 * 60_000));
@@ -256,6 +274,20 @@ export async function runScreener(opts: {
     };
 
     const nowIso = new Date(now).toISOString();
+    /** No route fits: cancelled in the calendar, one kind line in the chat, a plain email. Never sc3, which invites them to book again. */
+    const cancelNoFit = async (reason: string): Promise<boolean> => {
+      if (!m.manage_token || hour < 8 || hour >= 21) return false;                         // not in the night: the next morning run does it
+      const c = await cancelMeetingByStaff({ token: m.manage_token, offer: false });
+      if (!c.ok) { out.skipped.push(`${name}: the call could not be cancelled (${c.reason || 'no answer'}), trying again`); return false; }
+      e.decided = { at: nowIso, decision: 'cancel', reason, shadow: false };
+      e.cancelled = nowIso; out.cancelled += 1;
+      // The chat is open for 24 hours after their last message; later the email alone tells them.
+      const heard = Math.max(0, ...inbound.map((x) => ms(x.created_at)));
+      const told = conv && now - heard < 23 * HOUR && !stopped.has(conv.phone_e164)
+        ? (await sendNudge(admin, durable, ctx, { ws, leadId: lead.id, conv: conv.id, phone: conv.phone_e164, key: `${RULE.screener}_nofit:${m.id}`, detail: 'call cancelled: not eligible', text: `Hi ${firstNameOf(name)}, we have cancelled your call. ${NO_ROUTE_CLOSE}` })).sent : false;
+      log(store, { agent: 'screener', name, conv: conv?.id || null, leadId: lead.id, note: `Cancelled the call: ${reason}${told ? ' (told on WhatsApp)' : ''}` }, now);
+      return true;
+    };
     // Told not eligible with no other route: this call should not exist, whoever booked it.
     if (lead.eligibility === 'not_eligible' && conv && !lead.is_spotlight && camp.key !== 'australia' && startMs - now >= TOO_LATE
       && noCallAllowed({ lead, state: await loadState(admin, ws, conv.id), messages: chat as Parameters<typeof noCallAllowed>[0]['messages'], held: false })) {
@@ -268,23 +300,21 @@ export async function runScreener(opts: {
         continue;
       }
       if (!live) { e.decided = { at: nowIso, decision: 'cancel', reason, shadow: true }; continue; }
-      if (m.manage_token) {
-        if (hour < 8 || hour >= 21) continue;                                              // not in the night: the next morning run does it
-        const c = await cancelMeetingByStaff({ token: m.manage_token, offer: false });
-        if (!c.ok) { out.skipped.push(`${name}: the call could not be cancelled (${c.reason || 'no answer'}), trying again`); continue; }
-        e.decided = { at: nowIso, decision: 'cancel', reason, shadow: false };
-        e.cancelled = nowIso; out.cancelled += 1;
-        // The chat is open for 24 hours after their last message; later the email alone tells them.
-        const heard = Math.max(0, ...inbound.map((x) => ms(x.created_at)));
-        const told = now - heard < 23 * HOUR && !stopped.has(conv.phone_e164)
-          ? (await sendNudge(admin, durable, ctx, { ws, leadId: lead.id, conv: conv.id, phone: conv.phone_e164, key: `${RULE.screener}_nofit:${m.id}`, detail: 'call cancelled: not eligible', text: `Hi ${firstNameOf(name)}, we have cancelled your call. ${NO_ROUTE_CLOSE}` })).sent : false;
-        log(store, { agent: 'screener', name, conv: conv.id, leadId: lead.id, note: `Cancelled the call: ${reason}${told ? ' (told on WhatsApp)' : ''}` }, now);
-        continue;
-      }
+      if (m.manage_token) { await cancelNoFit(reason); continue; }
     }
     const haveProfile = hasCv || hasLinkedIn;
     // Nothing to check: we have their profile, and we booked the call or know the person.
-    if (haveProfile && (byUs || assessed || teamKnows)) { if (screen[m.id] && !e.decided) delete screen[m.id]; continue; }
+    // A CV nobody has judged, whoever booked: she reads it as soon as it is there, not just before the call.
+    let readCv = false;
+    if (!assessed && !teamKnows && lead.eligibility !== 'not_eligible' && (lead.profile_text || '').length > 200) {
+      const st = conv ? await loadState(admin, ws, conv.id) : null;
+      const judged = !!st?.verdict || Object.keys(st?.others || {}).length > 0 || (!!st?.ausRoute && st.ausRoute !== 'not_fit') || !!verdictInThread(chat as unknown as Parameters<typeof verdictInThread>[0]);
+      readCv = !judged;
+      // James answers a CV in the chat first: ten minutes for his verdict.
+      const cvAt = Math.max(0, ...inbound.filter((x) => x.media_type === 'document').map((x) => ms(x.created_at)));
+      if (readCv && now - Math.max(bookedMs, cvAt) < 10 * 60_000 && startMs - now > HOUR) continue;
+    }
+    if (haveProfile && !readCv && (byUs || assessed || teamKnows)) { if (screen[m.id] && !e.decided) delete screen[m.id]; continue; }
     // James asked in the chat when he booked it: that is the first ask, sc1 is not sent as well.
     const jamesAsk = chat.find((x) => isProfileAsk(x as Parameters<typeof isProfileAsk>[0]) && !x.template_name && ms(x.created_at) >= bookedMs - 10 * 60_000);
     if (live && !haveProfile && !e.asked && !e.askFailed && jamesAsk) e.asked = jamesAsk.created_at;
@@ -307,7 +337,7 @@ export async function runScreener(opts: {
     // 2. REMIND: 6 hours before and again 3 hours before, while they have shared nothing about their work.
     const repliedSinceAsk = askedAt > 0 && inbound.some((x) => (x.media_type === 'image' && ms(x.created_at) > askedAt) || saysTheirWork(x.body)) || saysTheirWork(m.notes);
     const lastNudge = Math.max(askedAt, ms(live ? e.reminded : e.shadowRemind));
-    if (!haveProfile && askedAt > 0 && !reminded && !repliedSinceAsk && now >= remindAt(startMs) && now < Math.min(startMs - REMIND2_BEFORE, decideAt(startMs, bookedMs))
+    if (!haveProfile && askedAt > 0 && !reminded && !repliedSinceAsk && now >= remindAt(startMs, bookedMs) && now < Math.min(remind2At(startMs, bookedMs), decideAt(startMs, bookedMs))
       && now - askedAt >= 2 * HOUR && hour >= 9 && hour < 21) {
       if (!live) e.shadowRemind = nowIso;
       else if (await send(`${RULE.screener}_remind:${m.id}`, SCREEN_TEMPLATES.remind)) {
@@ -317,23 +347,25 @@ export async function runScreener(opts: {
       continue;
     }
 
-    if (!haveProfile && askedAt > 0 && !reminded2 && !repliedSinceAsk && now >= startMs - REMIND2_BEFORE && now < decideAt(startMs, bookedMs)
+    if (!haveProfile && askedAt > 0 && !reminded2 && !repliedSinceAsk && now >= remind2At(startMs, bookedMs) && now < decideAt(startMs, bookedMs)
       && now - lastNudge >= HOUR && hour >= 8 && hour < 21) {
       if (!live) e.shadowRemind2 = nowIso;
       else if (await send(`${RULE.screener}_remind2:${m.id}`, SCREEN_TEMPLATES.remind)) {
         e.reminded2 = nowIso; out.reminded += 1;
-        log(store, { agent: 'screener', name, conv: conv?.id || null, leadId: lead.id, note: 'Last reminder, 3 hours before the call: share LinkedIn or their job role (sc2).' }, now);
+        log(store, { agent: 'screener', name, conv: conv?.id || null, leadId: lead.id, note: 'Last reminder before the call is decided: share LinkedIn or their job role (sc2).' }, now);
       } else e.reminded2 = nowIso;                                                      // one try only
       continue;
     }
 
     // 3. DECIDE, 2 hours before the call.
-    if (now < decideAt(startMs, bookedMs)) continue;
+    if (!readCv && now < decideAt(startMs, bookedMs)) continue;
     if (assessed || startMs - now < TOO_LATE) {
       e.decided = { at: nowIso, decision: 'keep', reason: assessed ? 'Already assessed as a fit; the call stays, still no CV or LinkedIn.' : 'Too close to the call to cancel it.', shadow: !live };
       out.kept += 1;
       continue;
     }
+    // A no-fit call is cancelled between 8am and 9pm only: the CV is read then, not over and over in the night.
+    if (readCv && (hour < 8 || hour >= 21)) continue;
     if (claudeLeft <= 0 || ctx.elapsedMs() > 12_000) continue;
     claudeLeft -= 1;
     // Asked = one of our messages really went (a refused one is not counted).
@@ -349,9 +381,17 @@ export async function runScreener(opts: {
     // A cancel needs us to have asked first, unless they were rated not eligible or want something we do not do.
     let decision = verdict.decision;
     if (decision === 'cancel' && !reached && !hasCv && !hasLinkedIn && lead.eligibility !== 'not_eligible' && !/sponsor|student|visitor|spouse|family|work permit|job offer/i.test(verdict.reason)) decision = 'ask_shailen';
+    if (decision === 'cancel' && teamSaysFit(chat)) decision = 'ask_shailen';                // the team told them they fit: his call
     if (decision === 'cancel' && !canSend && live) decision = 'ask_shailen';
     if (decision === 'cancel' && !haveProfile && lead.eligibility !== 'not_eligible' && inbound.some((x) => x.media_type === 'image')) decision = 'ask_shailen';   // it may be a photo of their CV
     if (decision === 'cancel' && teamKnows) decision = 'ask_shailen';                     // somebody on the team has written about them
+    // They sent a CV and it fits nothing: the kind close, and James never offers a call again.
+    if (decision === 'cancel' && live && (lead.profile_text || '').length > 200) {
+      if (await cancelNoFit(short(verdict.reason, 220)) && !['eligible', 'highly_eligible', 'not_eligible'].includes(formOnly ? '' : lead.eligibility || '')) {
+        await durable.from('leads').update({ eligibility: 'not_eligible', eligibility_source: 'ai', eligibility_at: nowIso }).eq('id', lead.id);
+      }
+      continue;
+    }
     e.decided = { at: nowIso, decision, reason: short(verdict.reason, 220), shadow: !live };
 
     if (decision === 'keep') { out.kept += 1; continue; }
@@ -397,6 +437,7 @@ export function briefOf(a: { lead: Lead; meeting: Meeting; camp: { key: string; 
     `We asked them for their CV or LinkedIn before the call: ${a.asked ? 'yes' : 'no'}.`,
     `Note they typed when booking: ${short(a.meeting.notes, 300) || 'none'}.`,
     `Call: ${Math.round((ms(a.meeting.starts_at) - a.now) / 60_000)} minutes from now.`,
+    ...((a.lead.profile_text || '').length > 200 ? [`Their CV:\n<cv>\n${headAndTail(a.lead.profile_text!, 6000)}\n</cv>`] : []),
     'Chat (oldest first, last 30):',
     ...(lines.length ? lines : ['(no messages)']),
   ].join('\n');
@@ -415,6 +456,13 @@ cancel, only in these cases:
 - The CRM rating is not_eligible and nothing new since suggests otherwise.
 - They told us their work and it clearly fits none of the routes above, for example appliance or vehicle repair, driving, security, cleaning, delivery, shop or restaurant work, with no tech, research, arts or business side. What they ticked on the ad form never outweighs what they wrote themselves. If the work is on the Australian PR list (for example an electrician or an engineer) while they booked for another route, choose ask_shailen.
 - They clearly want a job with visa sponsorship, a work permit or job offer, or another visa (student, visitor, family, spouse, skilled worker), not the routes above.
+When the CV is given, the CV decides, not the job title or the form:
+- Judge the main work of the last several years. A computer degree or a short tech job long ago does not make a tech profile: account, supplier, inventory, sales, HR, recruitment, accounting, administration and customer service careers fit no route, so cancel. Someone who shared a CV like that is not a "keep".
+- Read the chat for whose profile the call is about. If it is about another person (a wife, husband, child) or about art, music, film or design work the CV does not show, choose ask_shailen, never cancel.
+- On a UK booking, civil, mechanical, electrical and other non-software engineers, nurses, pharmacists, teachers, qualified tradespeople and science professionals fit Australian PR instead: ask_shailen and say so, never cancel.
+- Product owners, project managers and business analysts in IT delivery fit the Innovator Founder Visa: keep.
+- A business owner, a founder, or anyone with a real UK business idea: keep or ask_shailen.
+- If a "Team" message says they fit or can apply, choose ask_shailen, never cancel.
 ask_shailen: anything unclear, mixed or unusual.
 
 reason: one short plain sentence for Shailen saying what decided it.`;

@@ -41,6 +41,8 @@ export interface ChatMessage {
 export interface LeadFacts {
   id: string; full_name: string | null; stage: string | null; visa_type: string | null;
   eligibility: string | null; email: string | null; source: string | null;
+  /** Who rated them; "rule" and "derived" only copy the ad form. */
+  eligibility_source?: string | null;
   tags?: string[] | null;
   /** Set when the team added them by hand (lib/manual-leads.ts). */
   created_by?: string | null;
@@ -92,15 +94,32 @@ const AUSTRALIA_FORM_RE = /australian\s+pr\b/i;
 /** They got our Australia 189/190 message (lib/agents/offers.ts): what they answer is about Australia. */
 export const gotAusOpen = (messages: Partial<Pick<ChatMessage, 'direction' | 'template_name' | 'status'>>[]): boolean =>
   messages.some((m) => m.direction === 'out' && m.template_name === 'aus_open1' && m.status !== 'failed');
+/** We offered Australian PR to someone who came for the UK (30 Dec 2026): the fixed message, or James's own line for a relative. */
+export const AUS_OFFER_RE = /\bmay (also )?(suit|fit) Australian permanent residency/i;
+/** They answered that offer, or asked about Australia after we mentioned it: from here it is an Australia chat. */
+export function answeredAusOffer(messages: (Pick<ChatMessage, 'direction' | 'body' | 'template_values'> & Partial<Pick<ChatMessage, 'status'>>)[]): boolean {
+  let offered = false, named = false;
+  for (const m of messages) {
+    if (m.direction === 'out') {
+      if (m.status === 'failed') continue;
+      if (AUS_OFFER_RE.test(m.body || '')) offered = true;
+      if (/australian (permanent residency|pr)\b/i.test(m.body || '')) named = true;
+    } else if (offered || (named && /austral|\bpr\b/i.test(m.body || ''))) return true;
+  }
+  return false;
+}
+/** We asked, in our own words, whether they want the Innovator Founder Visa instead (30 Dec 2026): from there it is a UK chat. */
+const IFV_ASK_RE = /\bfits the UK Innovator Founder Visa better than Global Talent\b/i;
 export function isAustraliaChat(lead: Pick<LeadFacts, 'tags'> | null, messages: (Pick<ChatMessage, 'direction' | 'body' | 'template_values'> & Partial<Pick<ChatMessage, 'template_name' | 'status'>>)[]): boolean {
+  if (messages.some((m) => m.direction === 'out' && m.status !== 'failed' && IFV_ASK_RE.test(m.body || ''))) return false;
   if ((lead?.tags || []).includes('australia')) return true;
-  if (gotAusOpen(messages)) return true;
+  if (gotAusOpen(messages) || answeredAusOffer(messages)) return true;
   return messages.some((m) => m.direction === 'in' && AUSTRALIA_FORM_RE.test(m.body || ''));
 }
 
 export type DecisionAction = 'reply' | 'verdict' | 'book' | 'handoff' | 'wait';
 export type DecisionVerdict = 'none' | 'gtv_eligible' | 'gtv_highly_eligible' | 'not_eligible_offer_ifv' | 'not_eligible'
-  | 'doctor_plab' | 'dentist_ore' | 'ifv_eligible' | 'job_seeker';
+  | 'not_eligible_offer_aus' | 'doctor_plab' | 'dentist_ore' | 'ifv_eligible' | 'job_seeker';
 /** The Qualifier's "3 quick questions" templates (16 Dec 2026): a short answer to them counts as a profile. */
 export const QUALIFY_TEMPLATES = ['qq1'];
 /** The last quick-questions message, and whether they answered it. */
@@ -137,7 +156,7 @@ const DECISION_SCHEMA = {
   properties: {
     action: { type: 'string', enum: ['reply', 'verdict', 'book', 'handoff', 'wait'] },
     messages: { type: 'array', items: { type: 'string' } },
-    verdict: { type: 'string', enum: ['none', 'gtv_eligible', 'gtv_highly_eligible', 'not_eligible_offer_ifv', 'not_eligible', 'doctor_plab', 'dentist_ore', 'ifv_eligible', 'job_seeker'] },
+    verdict: { type: 'string', enum: ['none', 'gtv_eligible', 'gtv_highly_eligible', 'not_eligible_offer_ifv', 'not_eligible_offer_aus', 'not_eligible', 'doctor_plab', 'dentist_ore', 'ifv_eligible', 'job_seeker'] },
     slot: { type: 'string' },
     email: { type: 'string' },
     handoff_reason: { type: 'string' },
@@ -211,6 +230,8 @@ export function verdictInThread(messages: ChatMessage[]): string | null {
     }
     if (/do not arrange jobs or work permits\.\s+unfortunately|australian routes we handle, and we do not arrange jobs/.test(b)) return 'job seeker: politely closed, nothing to offer';
     if (/eligible to explore the uk innovator founder/.test(b)) return 'eligible to explore the Innovator Founder Visa';
+    if (IFV_ASK_RE.test(b)) return 'not eligible for the Global Talent Visa (Innovator Founder Visa offered)';
+    if (/not the right fit for the uk global talent visa/.test(b) && AUS_OFFER_RE.test(b)) return 'not eligible for the Global Talent Visa (Australian PR offered)';
   }
   return null;
 }
@@ -242,7 +263,7 @@ export function noCallAllowed(a: {
   if ((lead?.tags || []).includes('australia') || ['hot', ...CLIENT_LEAD_STAGES].includes((lead?.stage || '').toLowerCase())) return false;
   const others = Object.values(state.others || {});
   if (others.some((o) => ['gtv', 'gtv_high', 'ifv'].includes(o.verdict))) return false;                  // the call is for that person
-  const told = [...messages].reverse().find((m) => m.direction === 'out' && /your current profile is not eligible for the uk global talent/i.test(m.body || '') && !/innovator founder/i.test(m.body || ''));
+  const told = [...messages].reverse().find((m) => m.direction === 'out' && /your current profile is not eligible for the uk global talent|your profile does not fit the routes we handle right now/i.test(m.body || '') && !/innovator founder/i.test(m.body || ''));
   const own = state.verdict === 'not_plain' || (!!told && !state.verdict);
   const relative = !state.verdict && !told && others.length > 0 && others.every((o) => o.verdict === 'not_plain') && lead?.eligibility === 'not_eligible';
   if (!own && !relative) return false;
@@ -253,6 +274,77 @@ export function noCallAllowed(a: {
   return !after.some((m) => (m.direction === 'in'
     ? ARTS_RE.test(m.body || '')
     : (!!m.sent_by && /austral/i.test(m.body || '')) || (!!m.sent_by && !isAiMessage(m) && !m.template_name && CALL_OFFER_RE.test(m.body || ''))));
+}
+
+/** A teammate typed about a call, or that they fit, after `since`: a person has decided. */
+const teamTypedAfter = (messages: ChatMessage[], since: number, re: RegExp): boolean => messages.some((m) =>
+  m.direction === 'out' && !!m.sent_by && !isAiMessage(m) && !m.template_name && m.status !== 'failed' && Date.parse(m.created_at) > since && re.test(m.body || ''));
+/** "Shailen will review your profile personally": the CV was read, and a call is the right next step. */
+const REVIEW_OFFER_RE = /\b(review|go(ing)? through|look (at|through|into)|check)\b[^.?!]{0,60}\b(profile|work|cv|portfolio|case|background|experience|it)\b/i;
+/** A role with years or studies, typed in one message: enough to judge from. */
+const typedSummary = (m: Pick<ChatMessage, 'direction' | 'body'>): boolean => m.direction === 'in' && !/filled (in|out) your form/i.test(m.body || '')
+  && /\b\d+\s*\+?\s*(years?|yrs?)\b/i.test(m.body || '') && WORK_RE.test((m.body || '').replace(/\b\d+\s*\+?\s*(years?|yrs?)\b|\bexperience\b/gi, ''));
+/**
+ * NO CHECK, NO CALL (Shailen, 30 Dec 2026: a customer sent the CV and "11.30" in the same minute;
+ * James booked the time and never judged the CV, which did not fit). True while a CV we can read has
+ * had no verdict, no team rating and no "Shailen will review it" answer.
+ */
+export function cvNotJudged(ctx: Pick<ChatContext, 'lead' | 'state' | 'messages' | 'files' | 'meetings' | 'australia'>): boolean {
+  const { lead, state, messages } = ctx;
+  if (ctx.australia || state.ausRoute || isManualLead(lead) || ctx.meetings.some((m) => m.status === 'completed')) return false;
+  if (state.verdict || Object.keys(state.others || {}).length || verdictInThread(messages)) return false;
+  if (['hot', ...CLIENT_LEAD_STAGES].includes((lead?.stage || '').toLowerCase())) return false;
+  if (['eligible', 'highly_eligible', 'not_eligible'].includes(lead?.eligibility || '') && !['rule', 'derived'].includes(lead?.eligibility_source || '')) return false;
+  const readable = ctx.files.some((f) => f.pdfBase64 || (f.text && f.text.length > 200));
+  // Their CV, or a typed summary ("Data engineer, 7 years, B.Tech") when that is all we have.
+  const cv = messages.filter((m) => m.direction === 'in' && (readable ? m.media_type === 'document' : typedSummary(m)));
+  if (!cv.length) return false;
+  const since = Date.parse(cv[0].created_at);
+  return !teamTypedAfter(messages, since, /./)
+    && !messages.some((m) => isAiMessage(m) && m.status !== 'failed' && Date.parse(m.created_at) > since && REVIEW_OFFER_RE.test(m.body || '') && CALL_OFFER_RE.test(m.body || ''));
+}
+/** They typed something about their work: role, years or studies. */
+export const WORK_RE = /\b(\d+\s*\+?\s*(years?|yrs?)|experience|i('?m| am) an?\b|(work(ing)?|employed) (as|in|at|with|for)|engineer|developer|programmer|manager|architect|analyst|consultant|scientist|researcher|professor|lecturer|teacher|doctor|nurse|pharmacist|dentist|physio\w*|designer|artist|film\w*|musician|founder|director|head of|cto|ceo|electrician|plumber|carpenter|accountant|b\.?\s?tech|m\.?\s?tech|b\.e\b|mba|mca|bca|ph\.?d|m\.?sc|b\.?sc|degree)\b/i;
+const typedWork = (messages: ChatMessage[]): boolean => {
+  const said = messages.filter((m) => m.direction === 'in' && !/filled (in|out) your form/i.test(m.body || '')).map((m) => m.body || '').join(' ');
+  return said.length > 25 && WORK_RE.test(said);
+};
+/**
+ * NO PROFILE, NO CALL (Shailen, 30 Dec 2026): no CV we can read, no photo of one, nothing typed about
+ * their work and no verdict. A LinkedIn link alone does not count: it cannot be opened here.
+ */
+export function noProfileYet(ctx: Pick<ChatContext, 'lead' | 'state' | 'messages' | 'files' | 'meetings' | 'australia'>): boolean {
+  const { lead, state, messages } = ctx;
+  if (isManualLead(lead) || ctx.meetings.some((m) => ['completed', 'upcoming'].includes(m.status))) return false;
+  if (state.verdict || state.ausRoute || Object.keys(state.others || {}).length || verdictInThread(messages)) return false;
+  if (['hot', ...CLIENT_LEAD_STAGES].includes((lead?.stage || '').toLowerCase())) return false;
+  if (['eligible', 'highly_eligible', 'not_eligible'].includes(lead?.eligibility || '') && !['rule', 'derived'].includes(lead?.eligibility_source || '')) return false;
+  if (ctx.files.some((f) => f.seen || f.lost || f.pdfBase64 || f.imageBase64 || (f.text && f.text.length > 200))) return false;
+  if (messages.some((m) => m.direction === 'in' && (m.media_type === 'document' || m.media_type === 'image'))) return false;
+  return !typedWork(messages) && !quickAnswer(messages).answered && !teamTypedAfter(messages, 0, CALL_OFFER_RE);
+}
+/** Names a time, or asks for one. */
+const ASKS_TIME_RE = /\b(what|which) (day|time|date|slot|one)\b|\bshall i book\b|\b\d{1,2}(:\d{2})?\s?(am|pm)\b/i;
+/** Australia: booked only once their route was checked and fits (the 50% rule). */
+const ausChecked = (d: Pick<Decision, 'aus'>, ctx: ChatContext): boolean =>
+  ['189_190', '190', '858'].includes(d.aus && d.aus.route !== 'none' ? d.aus.route : ctx.state.ausRoute || '');
+/** True when the answer books, offers or times a call although their CV has not been judged. */
+export function skipsTheCv(d: Pick<Decision, 'action' | 'messages' | 'aus'>, ctx: ChatContext): boolean {
+  if (ctx.australia) {
+    return d.action === 'book' && !ausChecked(d, ctx) && !isManualLead(ctx.lead) && !/ifv|innovator/i.test(ctx.lead?.visa_type || '')
+      && !['hot', ...CLIENT_LEAD_STAGES].includes((ctx.lead?.stage || '').toLowerCase())
+      && !ctx.meetings.some((m) => ['completed', 'upcoming'].includes(m.status));
+  }
+  if (!['book', 'reply'].includes(d.action) || !cvNotJudged(ctx)) return false;
+  if (d.action === 'book') return true;
+  const said = (d.messages || []).join(' ');
+  return CALL_OFFER_RE.test(said) && !REVIEW_OFFER_RE.test(said);
+}
+/** The team cancelled their latest call and nobody on the team has written about a call since. */
+export function callStoppedByTeam(ctx: Pick<ChatContext, 'meetings' | 'messages'>): string | null {
+  if (ctx.meetings.some((m) => m.status === 'upcoming')) return null;
+  const at = ctx.meetings.map((m) => m.stoppedByTeam).filter((x): x is string => !!x).sort().pop();
+  return at && !teamTypedAfter(ctx.messages, Date.parse(at), CALL_OFFER_RE) ? at : null;
 }
 
 function describeMedia(m: ChatMessage): string {
@@ -324,11 +416,18 @@ export function buildPrompt(ctx: ChatContext): Anthropic.Beta.BetaContentBlockPa
     ...Object.entries(state.others || {}).map(([who, v]) => `Verdict already given for their ${who}: ${v.verdict}.`),
     ctx.callCheck ? 'CALL CHECK ONLY: a teammate has already answered their last message. Follow "When a teammate has already replied" in your instructions: "book", one short "reply" about the call time, or "wait".' : '',
     (() => { const q = quickAnswer(ctx.messages); return q.askedAt ? `Quick profile questions (qq1) sent ${stamp(q.askedAt)}: ${q.answered ? 'they answered (see the chat), so their answer is their profile' : 'no answer yet'}.` : ''; })(),
+    cvNotJudged(ctx)
+      ? 'CV NOT JUDGED YET: they sent a CV, or typed their role and experience, and it has had no verdict. No call may be offered, timed or booked before that, even if they have just picked a time or said yes to one. Use action "verdict" now (for another person\'s CV, fill "other_person"). Only a case under "When a verdict would be a guess" goes to the profile-review call instead. If the verdict is eligible and they named a time, your one extra line may ask to confirm that time.' : '',
+    noProfileYet(ctx)
+      ? 'NO PROFILE, NO CALL: we know nothing about their work, so no call may be offered, timed or booked yet, even if they ask for one or name a time. Follow step 1b.' : '',
+    `Innovator Founder Visa brochure already sent: ${ctx.messages.some((m) => m.direction === 'out' && m.status !== 'failed' && /innovator/i.test(m.media_name || '')) ? 'yes' : 'no'}.`,
+    callStoppedByTeam(ctx)
+      ? `CALL CANCELLED BY THE TEAM on ${stamp(callStoppedByTeam(ctx)!)}: do not offer, time or book another call. If they ask about it, say you are checking with the team, and put it in "alert".` : '',
     `Booking link already sent: ${ctx.messages.some((m) => m.direction === 'out' && /crm\.migrizo\.com\/book/.test(m.body || '')) ? 'yes' : 'no'}.`,
     `Call booked: ${upcoming.length ? upcoming.map((m) => describeSlot(m.starts_at, ctx.phoneE164)).join('; ') : 'none'}.`,
     // Shailen, 21 and 26 Dec 2026: keep asking while we have neither; a booked call needs it.
     !profile.have && !isManualLead(lead) && !held.length && lead?.eligibility !== 'not_eligible' && !CLIENT_LEAD_STAGES.includes(lead?.stage || '')
-      ? `NO CV OR LINKEDIN YET: we have neither from them. ${profile.known ? 'They were assessed only from what they typed.' : 'We know nothing certain about their work.'} Last asked: ${profile.askedAt ? stamp(profile.askedAt) : 'never'}. Follow step 1b.${profile.photo ? ' They sent a photo: if it shows their CV or LinkedIn, that is enough, do not ask again.' : ''}${upcoming.length ? ' Their booked call needs it: ask for it now. If they have neither, their industry, current role and years of experience are enough. Never cancel or move the call yourself: the team decides 2 hours before the call.' : ''}`
+      ? `NO CV OR LINKEDIN YET: we have neither from them. ${profile.known ? 'They were assessed only from what they typed.' : 'We know nothing certain about their work.'} Last asked: ${profile.askedAt ? stamp(profile.askedAt) : 'never'}. Follow step 1b.${profile.photo ? ' They sent a photo: if it shows their CV or LinkedIn, that is enough, do not ask again.' : ''}${upcoming.length ? ' Their booked call needs it: ask for it now. If they have neither, their industry, current role and years of experience are enough. Never cancel or move the call yourself: the team decides before the call.' : ''}`
       : '',
     `Full fee message already sent: ${ctx.messages.some((m) => m.direction === 'out' && m.status !== 'failed' && FULL_FEE_RE.test(m.body || '')) ? 'yes' : 'no'}.`,
     `Calls already held: ${held.length ? held.map((m) => describeSlot(m.starts_at, ctx.phoneE164)).join('; ') : 'none'}.`,
@@ -552,7 +651,7 @@ export function checkDecision(d: Decision, ctx: ChatContext): Checked {
     if (GIVEAWAY.test(m)) return handoff('The draft reply talked about being a bot or AI.');
     const link = badLink(m);
     if (link) return handoff(`The draft reply contained a link that is not on the approved list (${link.slice(0, 60)}).`);
-    if (/\{\{(?!MEET_LINK\}\})/.test(m)) return handoff('The draft reply contained an unfilled blank.');
+    if (/\{\{(?!MEET_LINK\}\}|IFV_PDF\}\})/.test(m)) return handoff('The draft reply contained an unfilled blank.');
   }
   const note = d.note.trim().slice(0, 300);
   const alert = (d.alert || '').trim().slice(0, 300) || undefined;
@@ -566,6 +665,13 @@ export function checkDecision(d: Decision, ctx: ChatContext): Checked {
     : { kind: 'reply', messages: [`Thank you for explaining${first ? `, ${first}` : ''}. ${NO_ROUTE_CLOSE}`], note: `Told not eligible before: closed politely, no call offered. ${note}`.trim().slice(0, 300) };
   if (noCall && d.action === 'book') return close();
   if (noCall && d.action === 'reply' && messages.some((m) => CALL_OFFER_RE.test(m) && !/austral/i.test(m))) return close();
+  // The team cancelled their call: only the team brings it back (30 Dec 2026).
+  if (callStoppedByTeam(ctx) && (d.action === 'book' || (d.action === 'reply' && messages.some((m) => CALL_OFFER_RE.test(m) && !/checking (this |it )?with the team/i.test(m))))) {
+    const at = Date.parse(callStoppedByTeam(ctx)!);
+    if (ctx.callCheck || ctx.messages.some((m) => isAiMessage(m) && Date.parse(m.created_at) > at && /checking this with the team/i.test(m.body || ''))) return { kind: 'wait', note: 'The team cancelled their call; the team has been told they want it again.' };
+    return { kind: 'reply', messages: [`Thanks${first ? `, ${first}` : ''}. I am checking this with the team and will come back to you here.`],
+      note: `The team cancelled their call: not booked again. ${note}`.trim().slice(0, 300), alert: 'They want a call again, but the team cancelled their last one. Book it yourself if you want it, or reply in the chat.' };
+  }
   const reviewCall = () => noCall ? close() : instead(
     `Thank you${first ? `, ${first}` : ''}. Shailen would like to go through your profile with you on a free call. What day and time suits you?`,
     'A verdict here would be a guess or was already given: offered a profile-review call instead.');
@@ -575,6 +681,13 @@ export function checkDecision(d: Decision, ctx: ChatContext): Checked {
   const held = ctx.meetings.some((m) => m.status === 'completed');
   const mayAsk = !profile.have && !profile.photo && !held && !CLIENT_LEAD_STAGES.includes(ctx.lead?.stage || '') && !isManualLead(ctx.lead) && ctx.lead?.eligibility !== 'not_eligible' && !d.stop_chasing;
   const asksAlready = messages.some((m) => ASKED_RE.test(m) || /\b(share|send|attach|upload) (it|them|that|the file|your (file|profile|details))\b/i.test(m));
+
+  // No profile, no call: the time is asked for only after we know their work (30 Dec 2026).
+  if (noProfileYet(ctx) && !ctx.callCheck && (d.action === 'book' || (d.action === 'reply' && messages.some((m) => ASKS_TIME_RE.test(m))))) {
+    const rest = d.action === 'reply' ? messages.filter((m) => !ASKS_TIME_RE.test(m)).slice(0, 2) : [];
+    const ask = `Happy to arrange a call${first ? `, ${first}` : ''}. Please first share your CV here, or your current role, years of experience and highest qualification. Then we will fix the time.`;
+    return { kind: 'reply', messages: rest.some((m) => ASKED_RE.test(m)) ? rest : [...rest, ask], note: `No profile yet: asked for it before any call. ${note}`.trim().slice(0, 300), alert };
+  }
 
   if (d.action === 'reply') {
     if (!messages.length) return { kind: 'wait', note: note || 'No reply needed.' };
@@ -602,7 +715,7 @@ export function checkDecision(d: Decision, ctx: ChatContext): Checked {
     // Someone closed as a job seeker who then shows a real career is assessed normally.
     if (other ? ctx.state.others?.[other] : before && !/^job.seeker/.test(before)) return reviewCall();
     const hasProfile = ctx.files.some((f) => f.seen || f.pdfBase64 || f.imageBase64 || (f.text && f.text.length > 200))
-      || quickAnswer(ctx.messages).answered
+      || quickAnswer(ctx.messages).answered || ctx.messages.some(typedSummary)
       || ctx.messages.filter((m) => m.direction === 'in' && !/filled (in|out) your form/i.test(m.body || '')).map((m) => m.body || '').join(' ').length > (other ? 40 : 100);
     if (!hasProfile && !NO_CV_VERDICTS.includes(d.verdict)) {
       if (isManualLead(ctx.lead)) return reviewCall();                         // added by hand: never asked for a CV
